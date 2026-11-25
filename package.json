@@ -1,0 +1,45 @@
+{
+  "name": "trident",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Trident — a local control plane where Claude Code runs a team of coding agents (Codex, Antigravity) through isolated, gated and reviewed tasks",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "workspaces": [
+    "packages/protocol",
+    "packages/core",
+    "packages/server",
+    "packages/mcp",
+    "packages/desktop",
+    "packages/web"
+  ],
+  "scripts": {
+    "build": "node scripts/verify.mjs && node scripts/verify-web.mjs && npm run build --workspace @trident/protocol && npm run build --workspace @trident/core && npm run build --workspace @trident/server && npm run build --workspace @trident/mcp && npm run build --workspace @trident/desktop && npm run build --workspace @trident/web",
+    "build:ts": "node scripts/verify.mjs && node scripts/verify-web.mjs",
+    "typecheck": "node scripts/verify.mjs && node scripts/verify-web.mjs",
+    "dev": "node scripts/dev.mjs",
+    "start": "node packages/server/dist/bin.js",
+    "doctor": "node scripts/doctor.mjs",
+    "smoke": "node scripts/smoke.mjs && node scripts/ui-smoke.mjs",
+    "setup:dsh": "node scripts/setup-dsh.mjs",
+    "mcp:install": "node scripts/install-mcp.mjs",
+    "hub": "node scripts/hub-service.mjs",
+    "project:init": "node scripts/init-project.mjs",
+    "acp:smoke": "node scripts/acp-smoke.mjs",
+    "clean": "rm -rf packages/*/dist packages/*/*.tsbuildinfo",
+    "test": "node --import ./packages/web/src/test-setup.mjs --test --test-concurrency=10 --test-reporter=spec packages/core/dist/*.test.js packages/server/dist/authority.test.js packages/server/dist/tasks-http.test.js packages/mcp/dist/client.test.js packages/mcp/dist/task-summary.test.js packages/desktop/dist/external-links.test.js scripts/hub-service.test.mjs scripts/worktree-setup.test.mjs scripts/init-project.test.mjs scripts/plugin.test.mjs scripts/efficiency-ledger.test.mjs scripts/export-public.test.mjs scripts/desktop-chat.test.mjs scripts/desktop-mcp-client.test.mjs scripts/desktop-claude-hook.test.mjs packages/web/src/*.test.ts packages/web/src/studio/*.test.ts",
+    "app": "npm run build && electron packages/desktop/dist/main.js",
+    "app:dev": "electron packages/desktop/dist/main.js",
+    "app:bundle": "node scripts/make-app.mjs",
+    "smoke:ui": "node scripts/ui-smoke.mjs"
+  },
+  "devDependencies": {
+    "@agentclientprotocol/claude-agent-acp": "0.89.1",
+    "@types/node": "^22.10.2",
+    "electron": "^44.3.0",
+    "typescript": "^5.7.2"
+  }
+}

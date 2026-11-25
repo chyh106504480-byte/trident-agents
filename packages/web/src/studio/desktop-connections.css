@@ -1,0 +1,19 @@
+.studio .desktop-connections{padding:18px;max-width:960px;margin:0 auto;width:100%}
+.studio .desktop-heading{display:flex;align-items:center;justify-content:space-between;gap:14px}
+.studio .desktop-connections h2,.studio .desktop-connections h3{margin:0 0 6px}
+.studio .desktop-connections p{color:var(--fg2);margin:6px 0 12px}
+.studio .desktop-connections button{border:1px solid var(--line);border-radius:10px;padding:6px 12px;background:var(--panel2);white-space:nowrap}
+.studio .desktop-connections button:disabled{opacity:.5;cursor:default}
+.studio .desktop-endpoints{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px;margin:22px 0}
+.studio .desktop-connections article{border:1px solid var(--line);border-radius:16px;background:var(--panel);padding:16px;min-width:0}
+.studio .desktop-connections small{color:var(--fg2)}
+.studio .desktop-readiness{color:var(--ok);font-size:12px}.studio .desktop-paused{color:var(--warn);font-size:12px}
+.studio .desktop-workspace,.studio .desktop-connections code{overflow-wrap:anywhere;font-size:12px}
+.studio .desktop-actions{display:flex;gap:8px;margin-top:16px;flex-wrap:wrap}
+.studio .desktop-room{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-top:10px}
+.studio .desktop-entry{margin:0 8px 14px;border:1px solid var(--line)!important;border-radius:10px;padding:8px 12px;text-align:left}
+.studio .desktop-create{margin-top:22px}.studio .desktop-create label{display:flex;align-items:center;gap:8px;margin:10px 0}
+.studio .desktop-create input:not([type="checkbox"]){min-width:0;max-width:100%;border:1px solid var(--line);border-radius:8px;padding:6px;color:var(--fg);background:var(--panel2)}
+.studio .desktop-create select,.studio .desktop-create textarea{min-width:0;max-width:100%;border:1px solid var(--line);border-radius:8px;padding:6px;color:var(--fg);background:var(--panel2);font:inherit}
+.studio .desktop-create label.desktop-prompt{flex-direction:column;align-items:stretch}
+.studio .desktop-create textarea{resize:vertical;width:100%;box-sizing:border-box}

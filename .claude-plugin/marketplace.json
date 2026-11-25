@@ -1,0 +1,8 @@
+{
+  "name": "trident-local",
+  "owner": { "name": "Trident" },
+  "description": "Trident：让 Claude Code 当 CEO，把开发工作派给 Codex 和 Antigravity",
+  "plugins": [
+    { "name": "trident", "source": "./plugins/trident", "description": "当 CEO：派任务、等结果、审改动、做决定" }
+  ]
+}

@@ -1,0 +1,163 @@
+{
+  "project_root": "..",
+  "preamble": [
+    "你在 **Trident** 项目里干活：一个本地的三端 agent 控制平面，把 DeepSeek Harness (dsh)、Claude Code、Codex 三个 coding agent 运行时接到同一个总线、同一个 Web UI 上，并让它们互相调用。",
+    "",
+    "开工前必读（它们是契约，不是参考）：",
+    "  - `AGENTS.md`           —— 硬性规矩",
+    "  - `docs/architecture.md` —— 包划分、类型、事件词汇表、REST 路由，逐字为准",
+    "  - `docs/agent-notes.md`  —— 三个运行时的实测行为（真跑出来的，不是猜的）",
+    "  - `packages/protocol/src/*.ts` —— 已经写好的类型，直接 import，不要重新定义",
+    "",
+    "铁律：",
+    "1. 只创建/修改任务点名的文件。多写一个文件、顺手重构隔壁模块，都算失败。",
+    "2. 不加任何第三方依赖。每个包的 package.json 里已经声明好了能用的依赖，其余一律用 Node 内置模块。",
+    "3. **构建由外部负责，你不要自己跑。** 不要找 tsc、不要 npm install、不要起服务、不要跑测试。",
+    "   本地校验由 codexctl 在你之外执行，真实的编译错误会被喂回给你。",
+    "4. TypeScript + ESM + Node >= 22，`module: NodeNext`：**相对 import 必须带 `.js` 后缀**（写 `./foo.js`，即使源文件是 `foo.ts`）。",
+    "5. 库代码里不要 `console.*`，用注入的 logger；只有 `src/bin.ts` 和 `scripts/` 下允许。",
+    "6. 导出的符号都要有一行 TSDoc。注释写「为什么」，不写「做了什么」。",
+    "7. 抛错一律用 `@trident/protocol` 的 `TridentError`，带稳定的 `code`。",
+    "8. 任何可能挂住的异步操作都要接 `AbortSignal`。",
+    "9. 风格随周围代码：2 空格缩进、单引号、**不写分号**。",
+    "",
+    "---",
+    ""
+  ],
+  "codex": {
+    "bin": "codex",
+    "model": null,
+    "model_tiers": {
+      "simple": "gpt-5.6-terra",
+      "core": "gpt-5.6-sol"
+    },
+    "reasoning_effort": "high",
+    "sandbox": "workspace-write",
+    "approval": "never",
+    "extra_args": [],
+    "timeout_sec": 3000,
+    "stall_timeout_sec": 420,
+    "use_subscription_auth": true,
+    "env": {}
+  },
+  "unity": {
+    "enabled": false
+  },
+  "build": {
+    "enabled": true,
+    "command": [
+      "node",
+      "scripts/verify.mjs"
+    ],
+    "timeout_sec": 900,
+    "error_pattern": "^(?P<file>[^\\s(][^(]*)\\((?P<line>\\d+),\\d+\\):\\s+error\\s+(?P<code>TS\\d+):\\s+(?P<msg>.*)$"
+  },
+  "git": {
+    "branch_prefix": "codex/",
+    "auto_branch": false,
+    "auto_commit": false,
+    "base_branch": "main"
+  },
+  "repair": {
+    "max_attempts": 2
+  },
+  "exclude_paths": [
+    ".claude",
+    ".vscode"
+  ],
+  "contract_files": [
+    "package.json",
+    "tsconfig.base.json",
+    "AGENTS.md",
+    "docs/architecture.md",
+    "docs/core-api.md",
+    "codexctl.py",
+    "trident.org.json",
+    "scripts/verify.mjs",
+    "scripts/verify-web.mjs",
+    "packages/protocol/src/types.ts",
+    "packages/protocol/src/errors.ts",
+    "packages/protocol/src/ids.ts",
+    "packages/protocol/src/index.ts"
+  ],
+  "gate_rules": [
+    {
+      "id": "G01",
+      "severity": "error",
+      "pattern": "\\bconsole\\.(log|debug|info)\\s*\\(",
+      "message": "库代码里不要留调试输出（bin.ts / scripts/ 除外）",
+      "exclude": [
+        "**/bin.ts",
+        "**/scripts/**",
+        "**/web/**"
+      ]
+    },
+    {
+      "id": "G02",
+      "severity": "error",
+      "pattern": "from\\s+'\\.\\.?/[^']*(?<!\\.js)(?<!\\.json)(?<!\\.css)'",
+      "message": "NodeNext：相对 import 必须带 .js 后缀",
+      "exclude": [
+        "**/web/**"
+      ]
+    },
+    {
+      "id": "G03",
+      "severity": "error",
+      "pattern": "@ts-(ignore|nocheck)",
+      "message": "不要用 @ts-ignore 掩盖类型错误"
+    },
+    {
+      "id": "G04",
+      "severity": "warn",
+      "pattern": "\\bTODO\\b|\\bFIXME\\b",
+      "message": "别留 TODO，任务里没要求的就别开头"
+    }
+  ],
+  "gate_include": [
+    "packages/**/*.ts",
+    "packages/**/*.tsx"
+  ],
+  "audit_checklist": [
+    {
+      "id": "A01",
+      "text": "只创建/修改了任务点名的文件"
+    },
+    {
+      "id": "A02",
+      "text": "没有引入新的第三方依赖"
+    },
+    {
+      "id": "A03",
+      "text": "没有修改 package.json / tsconfig / 受保护文件"
+    },
+    {
+      "id": "A04",
+      "text": "所有相对 import 都带 .js 后缀"
+    },
+    {
+      "id": "A05",
+      "text": "类型直接从 @trident/protocol import，没有重复定义"
+    },
+    {
+      "id": "A06",
+      "text": "错误路径有处理，抛的是 TridentError 且 code 正确"
+    },
+    {
+      "id": "A07",
+      "text": "可能挂住的异步操作接了 AbortSignal 或有超时"
+    },
+    {
+      "id": "A08",
+      "text": "没有留下 TODO / 未实现分支 / 调试输出"
+    },
+    {
+      "id": "A09",
+      "text": "命名与风格和周围代码一致（2 空格、单引号、不写分号）"
+    },
+    {
+      "id": "A10",
+      "text": "逐条满足任务验收标准"
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "name": "trident",
+  "displayName": "Trident",
+  "version": "0.7.0",
+  "description": "让 Claude Code 通过 Trident 统筹 Codex 和 Antigravity 开发工作。",
+  "author": { "name": "Trident" },
+  "userConfig": {
+    "trident_root": {
+      "type": "directory",
+      "title": "Trident 仓库目录",
+      "description": "可选。Trident 仓库的根目录，里面有 packages/ 和 scripts/。留空时使用 hub 启动时记下的目录。"
+    }
+  }
+}

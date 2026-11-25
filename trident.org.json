@@ -1,0 +1,210 @@
+{
+  "version": 1,
+  "members": [
+    {
+      "agentId": "claude",
+      "role": "ceo",
+      "title": "CEO",
+      "reach": "external",
+      "active": true
+    },
+    {
+      "agentId": "codex",
+      "role": "director",
+      "title": "代码总监",
+      "reach": "hub",
+      "active": true,
+      "reviewedBy": "codex",
+      "models": {
+        "simple": "gpt-6.2-sol",
+        "core": "gpt-6.2-astra"
+      },
+      "efforts": {
+        "simple": "medium",
+        "core": "high",
+        "review": "high"
+      },
+      "budget": {
+        "tasksPerDay": 30
+      },
+      "concurrency": 10
+    },
+    {
+      "agentId": "agy",
+      "role": "engineer",
+      "title": "代码工程师",
+      "reach": "hub",
+      "active": false,
+      "reviewedBy": "codex",
+      "models": {
+        "simple": "gemini-4-hydrogen",
+        "core": "gemini-4-carbon"
+      },
+      "efforts": {
+        "simple": "high",
+        "core": "high",
+        "review": "high"
+      },
+      "budget": {
+        "tasksPerDay": 40
+      },
+      "concurrency": 6
+    }
+  ],
+  "project": {
+    "defaultAssignee": "codex",
+    "review": true,
+    "limits": {
+      "maxRepairs": 2,
+      "maxReviewRounds": 2,
+      "turnTimeoutMs": 3000000,
+      "stallMs": 420000
+    },
+    "setup": [
+      [
+        "node",
+        "scripts/worktree-setup.mjs"
+      ]
+    ],
+    "preamble": [
+      "你在 **Trident** 项目里干活：一个本地的多 agent 控制平面，把 Claude Code（CEO）、Codex（总监）、Antigravity（agy，工程师）接到同一个总线、同一个 Web UI 上，并按组织结构分工。",
+      "",
+      "开工前必读（它们是契约，不是参考）：",
+      "  - `AGENTS.md` —— 硬性规矩",
+      "  - `docs/architecture.md` —— 包划分、类型、事件词汇表、REST 路由，逐字为准",
+      "  - `docs/core-api.md` —— `@trident/core` 每个模块的导出契约",
+      "  - `packages/protocol/src/*.ts` —— 已经写好的类型，直接 import，不要重新定义",
+      "",
+      "铁律：",
+      "1. 只改任务「可以改的文件」里列出的文件。列表以外的改动会被闸门直接打回。受保护文件（package.json、tsconfig、契约文档、protocol 包等）只有在这个列表里逐字写出路径时才能改。",
+      "2. 不加任何第三方依赖。每个包的 package.json 里已经声明好了能用的依赖，其余一律用 Node 内置模块。",
+      "3. 构建和测试由闸门在你之外执行，真实的错误会被喂回给你。在 hub 任务里**不要自己跑完整的 `npm run build` 和 `npm test`**：AGENTS.md 里「交回前先跑 build 和 test」这条，在任务里由闸门代劳，以本说明为准。几个任务同时跑全量构建和测试会把机器拖慢，让彼此的测试超时。确实需要自查时，只跑和你的改动相关的单个测试：core 先 `npm run build --workspace @trident/core`，再 `node --test --test-name-pattern \"<测试名>\" packages/core/dist/core.test.js`；web 用 AGENTS.md 里那条 web 单测命令。不要 npm install、不要起服务、不要跑 smoke。",
+      "4. TypeScript + ESM + Node >= 22，`module: NodeNext`：相对 import 必须带 `.js` 后缀（写 `./foo.js`，即使源文件是 `foo.ts`）。",
+      "5. 库代码里不要 `console.*`，用注入的 logger；只有 `src/bin.ts` 和 `scripts/` 下允许。",
+      "6. 导出的符号都要有一行 TSDoc。注释写「为什么」，不写「做了什么」。",
+      "7. 抛错一律用 `@trident/protocol` 的 `TridentError`，带稳定的 `code`。",
+      "8. 任何可能挂住的异步操作都要接 `AbortSignal`。",
+      "9. 风格随周围代码：2 空格缩进、单引号、不写分号。代码注释用英文，界面文字用中文。"
+    ],
+    "checklist": [
+      {
+        "id": "A01",
+        "text": "只创建/修改了任务「可以改的文件」里列出的文件"
+      },
+      {
+        "id": "A02",
+        "text": "没有引入新的第三方依赖"
+      },
+      {
+        "id": "A03",
+        "text": "受保护文件只改了任务逐字点名的那些，其余一个没动"
+      },
+      {
+        "id": "A04",
+        "text": "所有相对 import 都带 .js 后缀（web 包除外）"
+      },
+      {
+        "id": "A05",
+        "text": "类型直接从 @trident/protocol import，没有重复定义"
+      },
+      {
+        "id": "A06",
+        "text": "错误路径有处理，抛的是 TridentError 且 code 正确"
+      },
+      {
+        "id": "A07",
+        "text": "可能挂住的异步操作接了 AbortSignal 或有超时"
+      },
+      {
+        "id": "A08",
+        "text": "没有留下 TODO / 未实现分支 / 调试输出"
+      },
+      {
+        "id": "A09",
+        "text": "命名与风格和周围代码一致（2 空格、单引号、不写分号）"
+      },
+      {
+        "id": "A10",
+        "text": "逐条满足任务验收标准"
+      }
+    ],
+    "gate": {
+      "protectedFiles": [
+        "package.json",
+        "package-lock.json",
+        "packages/*/package.json",
+        "tsconfig.base.json",
+        "packages/*/tsconfig*.json",
+        "AGENTS.md",
+        "docs/architecture.md",
+        "docs/core-api.md",
+        "codexctl.py",
+        "codex/**",
+        "trident.org.json",
+        "packages/protocol/src/**",
+        "scripts/verify.mjs",
+        "scripts/verify-web.mjs",
+        "scripts/worktree-setup.mjs"
+      ],
+      "include": [
+        "packages/**/*.ts",
+        "packages/**/*.tsx"
+      ],
+      "rules": [
+        {
+          "id": "G01",
+          "severity": "error",
+          "pattern": "\\bconsole\\.(log|debug|info)\\s*\\(",
+          "message": "库代码里不要留调试输出（bin.ts 和 web 包除外）",
+          "exclude": [
+            "**/bin.ts",
+            "packages/web/**"
+          ]
+        },
+        {
+          "id": "G02",
+          "severity": "error",
+          "pattern": "from\\s+'\\.\\.?/[^']*(?<!\\.js)(?<!\\.json)(?<!\\.css)'",
+          "message": "NodeNext：相对 import 必须带 .js 后缀",
+          "exclude": [
+            "packages/web/**"
+          ]
+        },
+        {
+          "id": "G03",
+          "severity": "error",
+          "pattern": "@ts-(ignore|nocheck)",
+          "message": "不要用 @ts-ignore 掩盖类型错误"
+        },
+        {
+          "id": "G04",
+          "severity": "warn",
+          "pattern": "\\bTODO\\b|\\bFIXME\\b",
+          "message": "别留 TODO，任务里没要求的就别开头"
+        }
+      ],
+      "commands": [
+        {
+          "id": "build",
+          "argv": [
+            "env",
+            "TRIDENT_SKIP_CORE_TESTS=1",
+            "npm",
+            "run",
+            "build"
+          ],
+          "timeoutMs": 900000,
+          "errorPattern": "^(?<file>[^\\s(][^(]*)\\((?<line>\\d+),\\d+\\):\\s+error\\s+(?<code>TS\\d+):\\s+(?<msg>.*)$"
+        },
+        {
+          "id": "test",
+          "argv": [
+            "npm",
+            "test"
+          ],
+          "timeoutMs": 600000
+        }
+      ]
+    }
+  }
+}

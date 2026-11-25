@@ -1,0 +1,19 @@
+node_modules/
+dist/
+build/
+.codexctl/
+*.log
+.DS_Store
+.env
+.env.local
+data/
+*.tsbuildinfo
+.vite/
+coverage/
+dist-app/
+
+# `npm run smoke` 的一次性 hub 数据目录
+.smoke-data/
+
+# 任务的 worktree 与运行产物（闸门日志、补丁），见 docs/architecture.md「组织与任务」
+.trident/

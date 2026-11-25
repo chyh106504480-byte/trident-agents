@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "trident": {
+      "command": "node",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/mcp.mjs"],
+      "env": {
+        "TRIDENT_ROOT": "${user_config.trident_root}",
+        "TRIDENT_URL": "http://127.0.0.1:4317",
+        "TRIDENT_CALLER": "claude"
+      }
+    }
+  }
+}
