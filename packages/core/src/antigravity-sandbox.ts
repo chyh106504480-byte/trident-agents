@@ -3,10 +3,11 @@ import { randomUUID } from 'node:crypto'
 import { chmodSync, constants, lstatSync, mkdirSync, mkdtempSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
 import { lstat, open, rename, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, join, sep } from 'node:path'
 import { createInterface } from 'node:readline'
 import { TridentError } from '@trident/protocol'
 import type { CreateSessionOptions } from '@trident/protocol'
+import { sandboxDeniedDirectories } from './sandbox-policy.js'
 import { PROXY_VARIABLES } from './gemini-sandbox.js'
 import { awaitGroupExit, signalTree, whenGroupGone } from './process-tree.js'
 
@@ -27,15 +28,9 @@ export const antigravityEnabled = (env: NodeJS.ProcessEnv = process.env): boolea
 export const ANTIGRAVITY_DISABLED_REMEDY = 'Antigravity 默认不启用：Google 的 Antigravity FAQ 说消费者套餐不支持被第三方应用驱动。了解风险后仍要用，请以 TRIDENT_ANTIGRAVITY=1 启动 hub（npm run hub 安装服务时会带上它）。'
 
 /** Subscription login remedy shared by sandbox failures and health probes. */
-export const ANTIGRAVITY_LOGIN_REMEDY = 'agy 1.5.11 起把登录存进 macOS 钥匙串，Trident 的沙箱读不到。为 Trident 单独登录一次（令牌存成文件）：在终端运行 mkdir -p -m 700 ~/.trident/agy-login && HOME=~/.trident/agy-login agy，用 Google 账号登录（需要 Google AI Pro）后退出。'
+export const ANTIGRAVITY_LOGIN_REMEDY = 'agy 1.5.11 起默认把登录存进 macOS 钥匙串，Trident 的沙箱读不到。为 Trident 单独登录一次（令牌存成文件）：在终端运行 mkdir -p -m 700 ~/.trident/agy-login && AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true HOME=~/.trident/agy-login agy，用 Google 账号登录（需要 Google AI Pro）后退出。'
 
-/**
- * HOME for Trident's own agy login. The Security framework finds the login keychain
- * through HOME, so agy started with this HOME cannot reach a keychain and keeps the
- * token in its file store, which the sandbox can copy. The user's everyday login stays
- * in the keychain, and the sandbox never gains keychain access: opening it there would
- * let model-run commands read every item `/usr/bin/security` can, not just agy's.
- */
+/** Keeps Trident's file login separate from the user's everyday agy account. */
 export const antigravityLoginHome = (): string => join(homedir(), '.trident', 'agy-login')
 
 /** Token files a turn may copy, Trident's own login first; the second is agy's store before 1.5.11. */
@@ -68,6 +63,16 @@ export function findAntigravityLogin(): string | null {
 export const antigravityHostHome = (): string =>
   findAntigravityLogin() === antigravityLoginFiles()[0] ? antigravityLoginHome() : homedir()
 
+/** Pins agy to the file store so refreshing a token writes it back without opening the macOS keychain. */
+export function antigravityEnv(home = antigravityHostHome(), env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const childEnv: NodeJS.ProcessEnv = { PATH: env.PATH, HOME: home, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: 'true' }
+  for (const name of PROXY_VARIABLES) {
+    const value = env[name]
+    if (value && !value.includes('@')) childEnv[name] = value
+  }
+  return childEnv
+}
+
 const checkAbort = (signal?: AbortSignal): void => {
   if (signal?.aborted) throw new TridentError('cancelled', 'Antigravity 已取消。')
 }
@@ -76,6 +81,7 @@ const checkAbort = (signal?: AbortSignal): void => {
 export async function runAntigravityProcess(opts: {
   command: string; args: string[]; cwd: string; env: NodeJS.ProcessEnv
   signal?: AbortSignal; timeoutMs?: number; onLine?: (line: string) => void
+  onStderrLine?: (line: string) => void
 }): Promise<{ stdout: string; stderr: string; code: number | null; clean: boolean }> {
   checkAbort(opts.signal)
   const child = spawn(opts.command, opts.args, { cwd: opts.cwd, env: opts.env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
@@ -106,7 +112,11 @@ export async function runAntigravityProcess(opts: {
     if (stdout.length < 1_048_576) stdout += line.slice(0, 1_048_576 - stdout.length) + '\n'
     opts.onLine?.(line)
   })
-  errors.on('line', (line) => { stderr.push(line.slice(0, 4000)); if (stderr.length > 20) stderr.shift() })
+  errors.on('line', (line) => {
+    opts.onStderrLine?.(line)
+    stderr.push(line.slice(0, 4000))
+    if (stderr.length > 20) stderr.shift()
+  })
   const closed = new Promise<void>((done) => child.once('close', () => done()))
   const exited = new Promise<number | null>((done) => {
     child.once('error', () => { spawnFailed = true; done(null) })
@@ -200,7 +210,7 @@ export function createAntigravitySandbox(session: AntigravitySandboxSession, opt
     hubPrivateRoot ??= realpathSync(mkdtempSync(join(realpathSync(tmpdir()), 'trident-agy-')))
     const privateRoot = realpathSync(mkdtempSync(join(hubPrivateRoot, 'session-')))
     chmodSync(privateRoot, 0o700)
-    const denied = ['.trident', '.ssh', '.codex', '.claude', '.gemini', '.dsh', '.aws', '.azure', '.gnupg', '.kube', '.docker', '.config/gh', '.config/gcloud', 'Library/Keychains'].map((name) => resolve(homedir(), name))
+    const denied = sandboxDeniedDirectories()
     denied.push(hubPrivateRoot)
     for (let dir = cwd; ; dir = dirname(dir)) {
       denied.push(join(dir, '.gemini'))
@@ -269,9 +279,8 @@ export function createAntigravitySandbox(session: AntigravitySandboxSession, opt
           await rm(join(gemini, 'config'), { recursive: true, force: true })
           checkAbort(signal)
           const childEnv: NodeJS.ProcessEnv = {
-            PATH: env.PATH, HOME: home, TMPDIR: temp, XDG_CACHE_HOME: cache, CODEX_HOME: privateRoot,
+            ...antigravityEnv(home, env), TMPDIR: temp, XDG_CACHE_HOME: cache, CODEX_HOME: privateRoot,
             ...(env.LANG ? { LANG: env.LANG } : {}),
-            ...Object.fromEntries(PROXY_VARIABLES.filter((name) => env[name] && !env[name]!.includes('@')).map((name) => [name, env[name]])),
           }
           const prefix = ['sandbox', '-P', profile, '-C', cwd, '--']
           const codex = opts.codexCommand ?? 'codex'

@@ -1,8 +1,9 @@
 import { execFile, spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
-import type { WriteStream } from 'node:fs'
-import { lstat, mkdir, open, readFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { constants, type WriteStream } from 'node:fs'
+import { chmod, lstat, mkdir, mkdtemp, open, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { join, resolve, sep } from 'node:path'
 import type { Readable } from 'node:stream'
 import { StringDecoder } from 'node:string_decoder'
 import { TridentError } from '@trident/protocol'
@@ -13,6 +14,7 @@ import type {
   GateResult,
   GateSpec,
 } from '@trident/protocol'
+import { sandboxDeniedDirectories } from './sandbox-policy.js'
 import { matchGlob } from './glob.js'
 import { awaitGroupExit, signalTree, whenGroupGone } from './process-tree.js'
 
@@ -255,20 +257,107 @@ const processGroupMembers = (groupId: number | null): Promise<string> => {
   })
 }
 
-/** `codex sandbox` with the worker policy from architecture §6.6. */
+const gateEnvironment = (): Record<string, string> => {
+  const env: Record<string, string> = {}
+  for (const key of ['PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TERM']) {
+    const value = process.env[key]
+    if (value !== undefined) env[key] = value
+  }
+  return env
+}
+
+const gateProfile = 'trident_gate'
+
+const canonicalIfPresent = async (path: string): Promise<string> => {
+  try { return await realpath(path) } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    return path
+  }
+}
+
+// Git's worktree indirections are small regular files. Never wait on a FIFO or
+// copy the contents of an invalid pointer into a finding returned to a worker.
+const gitPointer = async (path: string, signal?: AbortSignal): Promise<string | null> => {
+  throwIfAborted(signal)
+  const info = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error
+    return null
+  })
+  if (info === null || info.isDirectory()) return null
+  const invalid = () => new TridentError('bad_request', '闸门无法解析 Git 元数据路径。')
+  if (!info.isFile()) throw invalid()
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  try {
+    const maxBytes = 8192
+    const opened = await file.stat()
+    if (!opened.isFile() || opened.size === 0 || opened.size > maxBytes) throw invalid()
+    const data = Buffer.alloc(opened.size)
+    const { bytesRead } = await file.read(data, 0, data.length, 0)
+    if (bytesRead !== data.length) throw invalid()
+    return data.toString('utf8').replace(/\r?\n$/u, '')
+  } finally { await file.close() }
+}
+
+const gateFilesystem = async (worktree: string, home: string, privateHome: string, signal?: AbortSignal): Promise<string[]> => {
+  const cwd = await realpath(worktree)
+  const sensitive = sandboxDeniedDirectories(home)
+  const credentialRoots = await Promise.all(sensitive.map(canonicalIfPresent))
+  const denied = new Set([...sensitive, ...sandboxDeniedDirectories(), ...credentialRoots, privateHome])
+  const protectedPath = (path: string): boolean =>
+    [...denied].some((root) => path === root || path.startsWith(root + sep))
+  if (protectedPath(cwd)) throw new TridentError('forbidden', '闸门工作目录位于凭据目录内。')
+
+  const readOnly = new Set<string>()
+  const protect = async (path: string): Promise<string | null> => {
+    const canonical = await canonicalIfPresent(path)
+    // A more specific read rule could reopen a credential subtree behind a symlink.
+    if (protectedPath(path) || protectedPath(canonical)) {
+      denied.add(path)
+      return null
+    }
+    readOnly.add(path)
+    readOnly.add(canonical)
+    return canonical
+  }
+  const protectGitDirectory = async (base: string, pointer: string): Promise<string | null> => {
+    // A pointer is worker-controlled. Only render an existing directory as a literal
+    // policy key, and keep malformed pointer text out of configuration diagnostics.
+    try {
+      const dir = await realpath(resolve(base, pointer))
+      if (pointer && !/[*?\[\]{}]/u.test(dir) && (await lstat(dir)).isDirectory()) return await protect(dir)
+    } catch {
+      // The finding below intentionally contains no filesystem error or path.
+    }
+    throw new TridentError('bad_request', '闸门无法解析 Git 元数据目录。')
+  }
+  let gitDir = await protect(join(cwd, '.git'))
+  if (gitDir !== null) {
+    const pointer = await gitPointer(gitDir, signal)
+    if (pointer !== null) {
+      if (!pointer.startsWith('gitdir: ')) throw new TridentError('bad_request', '闸门无法解析 worktree 的 .git 指针。')
+      gitDir = await protectGitDirectory(cwd, pointer.slice(8))
+    }
+  }
+  if (gitDir !== null) {
+    const common = await gitPointer(join(gitDir, 'commondir'), signal)
+    if (common !== null) await protectGitDirectory(gitDir, common)
+  }
+  for (const name of ['.codex', '.agents', '.aws']) await protect(join(cwd, name))
+
+  // As in agy's profiles, start from :read-only. Codex filesystem rules admit
+  // explicit write roots and more specific read-only exceptions inside them.
+  // Metadata symlinks can resolve to an existing policy key. Keep the strictest permission.
+  const permissions = new Map<string, string>([[':tmpdir', 'write'], [':slash_tmp', 'write'], [cwd, 'write']])
+  for (const path of readOnly) permissions.set(path, 'read')
+  for (const path of denied) permissions.set(path, 'deny')
+  return [...permissions].map(([path, permission]) => `${JSON.stringify(path)} = "${permission}"`)
+}
+
+/** Selects the gate profile in the launcher's private CODEX_HOME and resets the command environment. */
 export function codexSandboxArgv(argv: readonly string[]): string[] {
-  return [
-    'codex',
-    'sandbox',
-    '-c',
-    'sandbox_mode=workspace-write',
-    '-c',
-    'sandbox_workspace_write.network_access=false',
-    '-c',
-    'sandbox_workspace_write.writable_roots=[]',
-    '--',
-    ...argv,
-  ]
+  // Codex may augment PATH and set variables of its own while starting the sandbox.
+  const assignments = Object.entries(gateEnvironment()).map(([key, value]) => `${key}=${value}`)
+  return ['codex', 'sandbox', '-P', gateProfile, '--', '/usr/bin/env', '-i', ...assignments, ...argv]
 }
 
 /** Re-export the shared project-relative glob matcher. */
@@ -447,42 +536,69 @@ const executeCommand = async (
     return finishWithoutChild({ cancelled: true, spawnError: null, sandboxProgram: null })
   }
 
-  let argv: string[]
+  const env = gateEnvironment()
   let sandboxProgram: string | null = null
-  try {
-    const sandbox = opts.sandbox ?? codexSandboxArgv
-    argv = command.sandbox === false ? [...command.argv] : sandbox(command.argv)
-    sandboxProgram = command.sandbox === false ? null : (argv[0] ?? null)
-  } catch (error) {
-    return finishWithoutChild({
-      cancelled: false,
-      spawnError: error instanceof Error ? error : new Error(String(error)),
-      sandboxProgram,
-    })
-  }
-  if (argv.length === 0 || argv[0].length === 0) {
-    return finishWithoutChild({
-      cancelled: false,
-      spawnError: Object.assign(new Error('命令 argv 不能为空。'), { code: 'EINVAL' }),
-      sandboxProgram,
-    })
-  }
-
-  let child: ChildProcess
-  try {
-    child = spawn(argv[0], argv.slice(1), {
+  const launch = (argv: string[]): Promise<CommandExecution> => {
+    throwIfAborted(opts.signal)
+    if (!argv[0]) throw new TridentError('bad_request', '命令 argv 不能为空。')
+    sandboxProgram = command.sandbox === false ? null : argv[0]
+    const child = spawn(argv[0], argv.slice(1), {
       cwd: opts.worktree,
+      env,
       detached: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     })
+    return superviseCommand(child, command, opts, commandLog, sandboxProgram, startedAt)
+  }
+
+  try {
+    if (!command.argv[0]) throw new TridentError('bad_request', '命令 argv 不能为空。')
+    if (command.sandbox === false) return await launch(command.argv)
+    if (opts.sandbox && opts.sandbox !== codexSandboxArgv) return await launch(opts.sandbox(command.argv))
+
+    // Other gate processes can write to TMPDIR. All gate and agy profiles deny ~/.trident.
+    const argv = codexSandboxArgv(command.argv)
+    const home = await realpath(homedir())
+    const state = join(home, '.trident')
+    await mkdir(state, { recursive: true, mode: 0o700 })
+    if (!(await lstat(state)).isDirectory() || await realpath(state) !== state) {
+      throw new TridentError('forbidden', '闸门的私有配置父目录必须是真实目录。')
+    }
+    const privateHome = await mkdtemp(join(state, 'gate-codex-'))
+    try {
+      const canonical = await realpath(privateHome)
+      if (privateHome !== canonical) throw new TridentError('forbidden', '闸门的私有配置目录已改变。')
+      await chmod(canonical, 0o700)
+      const profile = [
+        `[permissions.${gateProfile}]`, 'extends = ":read-only"',
+        `[permissions.${gateProfile}.network]`, 'enabled = false',
+        `[permissions.${gateProfile}.filesystem]`,
+        ...await gateFilesystem(opts.worktree, home, canonical, opts.signal),
+        '',
+      ].join('\n')
+      await writeFile(join(privateHome, 'config.toml'), profile, { flag: 'wx', mode: 0o600, signal: opts.signal })
+      env.CODEX_HOME = privateHome
+      return await launch(argv)
+    } finally {
+      await rm(privateHome, { recursive: true, force: true, maxRetries: 3 })
+    }
   } catch (error) {
     return finishWithoutChild({
-      cancelled: false,
-      spawnError: error instanceof Error ? error : new Error(String(error)),
+      cancelled: opts.signal?.aborted === true,
+      spawnError: error instanceof Error ? error : TridentError.from(error),
       sandboxProgram,
     })
   }
+}
 
+const superviseCommand = async (
+  child: ChildProcess,
+  command: GateCommand,
+  opts: GateRunOptions,
+  commandLog: CommandLog,
+  sandboxProgram: string | null,
+  startedAt: number,
+): Promise<CommandExecution> => {
   const processGroupId = child.pid ?? null
   const outputText = createBoundedText()
   const stdoutDecoder = new StringDecoder('utf8')
@@ -657,8 +773,8 @@ const startupFinding = (
   execution: CommandExecution,
 ): GateFinding => {
   const missingSandbox = execution.spawnError?.code === 'ENOENT'
-    && command.sandbox !== false
-  const sandboxProgram = execution.sandboxProgram ?? 'codex'
+    && execution.sandboxProgram !== null
+  const sandboxProgram = execution.sandboxProgram
   return {
     source: 'command',
     severity: 'error',

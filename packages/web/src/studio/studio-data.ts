@@ -42,7 +42,10 @@ export type RosterAgent = {
   role: string
   state: string
   status: AvatarStatus
+  /** Conversations the owner opened. */
   sessions: RosterSession[]
+  /** Everything else the employee is in — opened by another agent, or older than the opener record — folded away by default. */
+  others: RosterSession[]
 }
 
 const MINUTE = 60_000
@@ -57,6 +60,15 @@ export const isStudioAgent = (id: string): id is StudioAgent => (studioAgents as
 /** Sessions the hub opens for task workers/reviewers belong to the task, not to a conversation. */
 export const isTaskSession = (session: Pick<SessionRecord, 'tags'>): boolean =>
   session.tags.some((tag) => tag.startsWith('task:'))
+
+/** The hub's tag on a session the owner opened (from this page, or any other owner request). */
+export const ownerOpenedTag = 'opened-by:owner'
+
+/**
+ * Whether the owner opened this session. Sessions from before the hub recorded openers carry no
+ * such tag; nearly all of those were agents' and test runs', so they count as someone else's.
+ */
+export const isOwnerSession = (session: Pick<SessionRecord, 'tags'>): boolean => session.tags.includes(ownerOpenedTag)
 
 /** Conversations shown in the roster: not archived, not a task worker, and one of the studio employees. */
 export const rosterSessions = (sessions: SessionRecord[]): SessionRecord[] =>
@@ -214,49 +226,55 @@ export const buildRoster = (input: RosterInput): RosterAgent[] => {
     : studioAgents
   return employees.map((id) => {
     const member = input.members.find((m) => m.agentId === id)
-    const mine = orderSessions(visible.filter((s) => s.agentId === id))
+    const listed = orderSessions(visible.filter((s) => s.agentId === id))
     const all = input.sessions.filter((s) => s.agentId === id && !isTaskSession(s))
     const profile = agentProfiles[id]
     const { state, status } = stateFor(id, all, input, member)
+    const row = (s: SessionRecord): RosterSession => ({
+      id: s.id,
+      name: s.title.trim() || defaultShortName,
+      time: relativeTime(input.now, s.updatedAt),
+      running: s.status === 'running',
+      unread: input.unread.has(s.id),
+    })
     return {
       id,
       name: profile.name,
       role: member?.title?.trim() || profile.role,
       state,
       status,
-      sessions: mine.map((s) => ({
-        id: s.id,
-        name: s.title.trim() || defaultShortName,
-        time: relativeTime(input.now, s.updatedAt),
-        running: s.status === 'running',
-        unread: input.unread.has(s.id),
-      })),
+      sessions: listed.filter(isOwnerSession).map(row),
+      others: listed.filter((s) => !isOwnerSession(s)).map(row),
     }
   })
 }
 
 /**
- * Pick the session to show. A stored/current id wins only while it is still in the
- * roster; otherwise fall back to the most recently updated visible session, or null.
+ * Pick the session to show. A stored/current id wins only while it is still in the roster
+ * (folded or not); otherwise fall back to the owner's most recently updated session, or null —
+ * never to a folded one, which would unfold it unasked.
  */
 export const resolveSelection = (candidate: string | null, sessions: SessionRecord[]): string | null => {
   const visible = rosterSessions(sessions)
   if (candidate && visible.some((s) => s.id === candidate)) return candidate
-  return orderSessions(visible)[0]?.id ?? null
+  return orderSessions(visible.filter(isOwnerSession))[0]?.id ?? null
 }
 
-/** After closing `closedId`, move to its neighbour under the same employee, else the newest session left. */
+/**
+ * After closing `closedId`, move to its neighbour in the same list (the owner's, or the folded one)
+ * under the same employee, else the owner's newest session left, else null.
+ */
 export const selectionAfterClose = (closedId: string, sessions: SessionRecord[]): string | null => {
   const visible = orderSessions(rosterSessions(sessions))
   const closed = visible.find((s) => s.id === closedId)
-  const rest = visible.filter((s) => s.id !== closedId)
   if (closed) {
-    const siblings = visible.filter((s) => s.agentId === closed.agentId)
+    const owned = isOwnerSession(closed)
+    const siblings = visible.filter((s) => s.agentId === closed.agentId && isOwnerSession(s) === owned)
     const at = siblings.findIndex((s) => s.id === closedId)
     const next = siblings[at + 1] ?? siblings[at - 1]
     if (next) return next.id
   }
-  return rest[0]?.id ?? null
+  return visible.find((s) => s.id !== closedId && isOwnerSession(s))?.id ?? null
 }
 
 /** Names already used under one employee, excluding the session being named. */
@@ -299,6 +317,33 @@ export const writeSelection = (id: string | null, storage: WritableStorage | nul
   }
 }
 
+/** localStorage key remembering which employees' folded 「其他会话」 lists are open. */
+export const foldStorageKey = 'trident-studio-others-open'
+
+/** Employees whose folded list was left open; anything unreadable means all folded. */
+export const readOpenFolds = (storage: ReadableStorage | null = browserStorage()): Record<string, boolean> => {
+  if (!storage) return {}
+  try {
+    const parsed: unknown = JSON.parse(storage.getItem(foldStorageKey) ?? '{}')
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    return Object.fromEntries(Object.entries(parsed).filter((entry): entry is [string, true] => entry[1] === true))
+  } catch {
+    return {}
+  }
+}
+
+/** Remember which folded lists are open; storage failures are ignored. */
+export const writeOpenFolds = (open: Record<string, boolean>, storage: WritableStorage | null = browserStorage()): void => {
+  if (!storage) return
+  try {
+    const kept = Object.fromEntries(Object.entries(open).filter(([, value]) => value))
+    if (Object.keys(kept).length === 0) storage.removeItem(foldStorageKey)
+    else storage.setItem(foldStorageKey, JSON.stringify(kept))
+  } catch {
+    // The fold just starts closed after a reload.
+  }
+}
+
 /**
  * A 「新话题」 under this employee that was never spoken in, so 「＋ 新话题」 can reuse it
  * instead of piling up empties. Untouched means: still the default title, idle, no turn
@@ -312,6 +357,8 @@ export const findReusableEmptyTopic = (
   const hit = orderSessions(rosterSessions(sessions)).find(
     (s) =>
       s.agentId === agentId &&
+      // Reusing a folded session would put someone else's conversation in front of the owner.
+      isOwnerSession(s) &&
       s.title.trim() === defaultShortName &&
       s.status === 'idle' &&
       s.lastStopReason === null &&

@@ -1,5 +1,7 @@
 import { basename } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import {
+  CLAUDE_SHARED_TAG,
   TridentError,
   newPromptId,
   newSessionId,
@@ -9,9 +11,15 @@ import type {
   AgentDescriptor,
   AgentHealth,
   AgentId,
+  ClaudeConversation,
+  ClaudeConversationHistory,
+  ClaudeDesktopOpen,
+  ClaudeHolder,
   ContentBlock,
   CreateSessionOptions,
   EffortOption,
+  ImageInput,
+  MessageFrom,
   ModelOption,
   SearchHit,
   SessionRecord,
@@ -25,6 +33,11 @@ import { assertGeminiSessionOptions, createAcpAdapter } from './acp-adapter.js'
 import { defaultDescriptors, explainAuthFailure, isAuthFailure } from './agents.js'
 import { createAntigravityAdapter } from './antigravity-adapter.js'
 import { createCodexAdapter } from './codex-adapter.js'
+import {
+  conversationTitle, defaultClaudeEnvironment, describeClaudeConversations, historyEvents,
+  isClaudeNativeId, readClaudeHolders, readDesktopRecords,
+} from './claude-conversations.js'
+import type { ClaudeEnvironment } from './claude-conversations.js'
 import { verifyDshSandbox } from './dsh-sandbox.js'
 import { createMockAdapter } from './mock-adapter.js'
 import { assertSafeWorkingDirectory } from './workspace-guard.js'
@@ -44,6 +57,8 @@ export type HubOptions = {
   healthRefreshMs?: number
   /** Idle time before a running turn gets a stall notice. Defaults to two minutes; 0 disables it. */
   stallWarnMs?: number
+  /** Wall time and periodic checks can advance independently across system sleep. */
+  stallClock?: { now(): number; every(ms: number, tick: () => void): () => void }
   /**
    * Trident's own state directories. No session may work in one: an agent that
    * edits without asking could otherwise rewrite transcripts and the access
@@ -52,6 +67,8 @@ export type HubOptions = {
   protectedPaths?: string[]
   /** Uses the same isolated Codex state as the supervisor recovery reader. */
   codexHome?: string
+  /** Overrides native Claude services, the release wait and the parked prompt poll (5000 ms, 0 disables). */
+  claude?: Partial<ClaudeEnvironment> & { releaseWaitMs?: number; parkedPollMs?: number }
 }
 
 /** Unified control surface for Trident's configured agent runtimes. */
@@ -65,18 +82,36 @@ export interface Hub {
   /** Thinking efforts the adapter can advertise without opening a new session. */
   efforts(agentId: AgentId): EffortOption[] | null
   health(agentId?: AgentId, signal?: AbortSignal): Promise<AgentHealth[]>
+  /** Lists native Claude conversations and their open Trident bindings. */
+  claudeConversations(): Promise<ClaudeConversation[]>
+  /** Reads one native transcript through the SDK. */
+  claudeConversation(nativeId: string, opts?: { limit?: number }): Promise<ClaudeConversationHistory>
+  /** Live processes holding one conversation right now; a registry read only, no transcript. */
+  claudeHolders(nativeId: string): Promise<ClaudeHolder[]>
+  /** Creates, reuses or reopens a binding without starting a Claude process. */
+  adoptClaudeConversation(nativeId: string, openedBy: string | null): Promise<SessionRecord>
+  /** Opens a native transcript in Claude desktop, handing off its open Trident binding first. */
+  openInClaudeDesktop(nativeId: string): Promise<ClaudeDesktopOpen>
+  /** Releases an eligible Trident session and hands its transcript to Claude desktop. */
+  shareWithClaudeDesktop(sessionId: string): Promise<{ session: SessionRecord } & ClaudeDesktopOpen>
+  /** Stores or replaces the owner's waiting message on an open shared Claude session. */
+  parkPrompt(sessionId: string, text: string): Promise<SessionRecord>
+  /** Takes back the parked text, including one stopped by an error or session close. */
+  unparkPrompt(sessionId: string): Promise<{ text: string | null }>
+  /** One pass over waiting parked prompts; the hub's own timer calls it every `parkedPollMs`. */
+  sendParkedPrompts(): Promise<void>
   createSession(
     agentId: AgentId,
     opts: CreateSessionOptions,
     signal?: AbortSignal,
   ): Promise<SessionRecord>
   /** Fire-and-forget: returns as soon as the turn is accepted. */
-  prompt(sessionId: string, text: string): Promise<{ promptId: string }>
+  prompt(sessionId: string, text: string, opts?: { from?: MessageFrom; images?: ImageInput[] }): Promise<{ promptId: string }>
   /** Waits for `turn.end`, returns the assistant reply. */
   promptAndWait(
     sessionId: string,
     text: string,
-    opts?: { timeoutMs?: number; signal?: AbortSignal },
+    opts?: { timeoutMs?: number; signal?: AbortSignal; from?: MessageFrom; images?: ImageInput[] },
   ): Promise<{ promptId: string; reply: string; stopReason: string; error?: string }>
   cancel(sessionId: string): Promise<void>
   closeSession(sessionId: string): Promise<void>
@@ -128,6 +163,11 @@ type PermissionAnswer = {
  */
 const PERMISSION_TIMEOUT_MS = 600_000
 
+// Check at least every 10s so a long warning threshold does not hide a sleep gap.
+const WAKE_CHECK_INTERVAL_MS = 10_000
+// Allow ordinary event-loop delays of a few seconds before treating a late check as a wake.
+const WAKE_CHECK_SLACK_MS = 5_000
+
 /** Longest accepted manual session title, counted in code points. */
 const MAX_SESSION_TITLE_CHARS = 200
 const MAX_SESSION_TAGS = 20
@@ -150,14 +190,36 @@ export const normalizeSessionTitle = (title: string): string => {
   return trimmedTitle
 }
 
-/** Trim, de-duplicate, and validate session tags before they are persisted. */
+/** Prefix of the hub-written tag naming who opened a session: `owner`, or the calling agent's id. */
+export const OPENED_BY_PREFIX = 'opened-by:'
+
+/**
+ * Drops every `opened-by:` tag the request carried and appends the hub's own, so a caller can
+ * never claim another opener (an agent posing as the owner would surface in the owner's list).
+ */
+export const withOpener = (tags: readonly string[], opener: string | null): string[] => [
+  ...tags.filter((tag) => !tag.trim().startsWith(OPENED_BY_PREFIX)),
+  ...(opener ? [`${OPENED_BY_PREFIX}${opener}`] : []),
+]
+
+const withoutSharedTag = (tags: readonly string[]): string[] =>
+  tags.filter(tag => tag.trim() !== CLAUDE_SHARED_TAG)
+
+/**
+ * Trim, de-duplicate and validate tags. The opener and Claude sharing tag sit outside the caller's allowance.
+ */
 export const normalizeSessionTags = (tags: string[]): string[] => {
   const normalized: string[] = []
   const seen = new Set<string>()
+  let counted = 0
+  let openerSeen = false
   for (const tag of tags) {
     const trimmedTag = tag.trim()
     if (trimmedTag.length === 0) continue
-    if ([...trimmedTag].length > MAX_SESSION_TAG_CHARS) {
+    // One opener at most is exempt; any further `opened-by:` tag is held to the ordinary limits.
+    const opener = !openerSeen && trimmedTag.startsWith(OPENED_BY_PREFIX)
+    if (opener) openerSeen = true
+    if (!opener && [...trimmedTag].length > MAX_SESSION_TAG_CHARS) {
       throw new TridentError(
         'bad_request',
         `会话标签不能超过 ${MAX_SESSION_TAG_CHARS} 个字符。`,
@@ -166,8 +228,9 @@ export const normalizeSessionTags = (tags: string[]): string[] => {
     if (seen.has(trimmedTag)) continue
     seen.add(trimmedTag)
     normalized.push(trimmedTag)
+    if (!opener && trimmedTag !== CLAUDE_SHARED_TAG) counted += 1
   }
-  if (normalized.length > MAX_SESSION_TAGS) {
+  if (counted > MAX_SESSION_TAGS) {
     throw new TridentError('bad_request', `会话最多只能有 ${MAX_SESSION_TAGS} 个标签。`)
   }
   return normalized
@@ -249,6 +312,15 @@ export function stallHint(descriptor: AgentDescriptor, last: TridentEvent | null
 /** Creates the registry that maps agent-native sessions onto Trident sessions. */
 export function createHub(opts: HubOptions): Hub {
   const descriptors = opts.descriptors ?? defaultDescriptors(opts.repoRoot)
+  const claudeAgent = descriptors.find(d => d.id === 'claude' && d.kind === 'claude')
+    ?? descriptors.find(d => d.kind === 'claude')
+  const claude = { ...defaultClaudeEnvironment(), ...opts.claude }
+  const requireClaude = (): AgentId => {
+    if (!claudeAgent) throw new TridentError('agent_unavailable', '没有配置 Claude Code 成员。')
+    return claudeAgent.id
+  }
+  const isShared = (record: SessionRecord): boolean =>
+    record.agentId === claudeAgent?.id && record.tags.includes(CLAUDE_SHARED_TAG)
   const adapters = new Map<AgentId, AgentAdapter>()
   const supportsGeminiSandbox = (descriptor: AgentDescriptor): boolean =>
     descriptor.kind === 'gemini' && descriptor.args.length === 1 && descriptor.args[0] === '--acp'
@@ -269,7 +341,22 @@ export function createHub(opts: HubOptions): Hub {
   let disposing = false
   let healthRefreshTimer: ReturnType<typeof setInterval> | undefined
   let healthRefreshInProgress = false
-  let stallWarnTimer: ReturnType<typeof setInterval> | undefined
+  const stallClock = opts.stallClock ?? {
+    now: Date.now,
+    every(ms: number, tick: () => void) {
+      const timer = setInterval(tick, ms)
+      timer.unref()
+      return () => clearInterval(timer)
+    },
+  }
+  let stopStallChecks: (() => void) | undefined
+  let parkedTimer: ReturnType<typeof setInterval> | undefined
+  /** Parked sends under way, per session: one stalled conversation must not hold up the others. */
+  /** Holder reads under way, per native id, shared by concurrent callers. */
+  const holderReads = new Map<string, Promise<ClaudeHolder[]>>()
+  const parkedAttempts = new Map<string, Promise<void>>()
+  const waitingParkedSessions = new Set<string>()
+  const sendingParkedSessions = new Set<string>()
   const stalledTurns = new Map<string, {
     promptId: string
     lastProgressAt: number
@@ -278,21 +365,38 @@ export function createHub(opts: HubOptions): Hub {
   }>()
   const currentPromptIds = new Map<string, string>()
 
-  const publishTransient = (event: TridentEvent): void => {
-    opts.bus.publish({ ...event, seq: 0, ts: Date.now() })
+  const publishTransient = (event: TridentEvent): StoredEvent => {
+    const stored = { ...event, seq: 0, ts: Date.now() }
+    opts.bus.publish(stored)
+    return stored
   }
 
   const appendAndPublish = (sessionId: string, event: TridentEvent): StoredEvent => {
+    // A late completion still wakes turn waiters after deletion, without recreating event rows.
+    if ((event.kind === 'turn.end' || event.kind === 'error') && !opts.store.getSession(sessionId)) {
+      return publishTransient(event)
+    }
     const stored = opts.store.appendEvent(sessionId, event)
     opts.bus.publish(stored)
     return stored
+  }
+
+  const publishCreated = (record: SessionRecord): void => {
+    appendAndPublish(record.id, {
+      kind: 'session.created', sessionId: record.id, agentId: record.agentId, cwd: record.cwd, title: record.title,
+    })
+    // Subscribers need both the shared tag and the native ID to load a new binding's history.
+    if (record.tags.length > 0) {
+      const patch = isShared(record) ? { tags: record.tags, externalId: record.externalId } : { tags: record.tags }
+      appendAndPublish(record.id, { kind: 'session.updated', sessionId: record.id, patch })
+    }
   }
 
   const updateStallTracking = (sessionId: string, event: TridentEvent): void => {
     if (event.kind === 'turn.start') {
       stalledTurns.set(sessionId, {
         promptId: event.promptId,
-        lastProgressAt: Date.now(),
+        lastProgressAt: stallClock.now(),
         lastEvent: event,
         notices: 0,
       })
@@ -310,7 +414,7 @@ export function createHub(opts: HubOptions): Hub {
 
     const tracked = stalledTurns.get(sessionId)
     if (!tracked) return
-    tracked.lastProgressAt = Date.now()
+    tracked.lastProgressAt = stallClock.now()
     tracked.lastEvent = event
     tracked.notices = 0
   }
@@ -318,13 +422,18 @@ export function createHub(opts: HubOptions): Hub {
   const publishSessionUpdate = (
     sessionId: string,
     patch: Partial<SessionRecord>,
-  ): void => {
-    opts.store.updateSession(sessionId, patch)
+  ): SessionRecord => {
+    const record = opts.store.updateSession(sessionId, patch)
+    if ('parkedPrompt' in patch) {
+      if (record.parkedPrompt?.error === null) waitingParkedSessions.add(sessionId)
+      else waitingParkedSessions.delete(sessionId)
+    }
     appendAndPublish(sessionId, {
       kind: 'session.updated',
       sessionId,
       patch,
     })
+    return record
   }
 
   const applyEventState = (
@@ -604,6 +713,7 @@ export function createHub(opts: HubOptions): Hub {
   // history and shows buttons that can never resolve anything — the session
   // looks blocked on a decision nobody can make. Close them out at startup.
   for (const record of opts.store.listSessions()) {
+    if (record.parkedPrompt?.error === null) waitingParkedSessions.add(record.id)
     const unresolved = new Map<string, string>()
     const events = opts.store.listEvents(record.id)
     for (const event of events) {
@@ -657,6 +767,9 @@ export function createHub(opts: HubOptions): Hub {
     }
     return selected
   }
+
+  const models = (agentId: AgentId): ModelOption[] | null =>
+    adapter(agentId).advertisedModels?.() ?? opts.store.getAgentModels(agentId)
 
   // Persisted access is sufficient to recover the same process after a restart.
   const sessionAdapter = (record: Pick<SessionRecord, 'agentId' | 'access' | 'id' | 'cwd' | 'tags'> & { hubTools?: boolean; status?: SessionRecord['status'] }): AgentAdapter => {
@@ -730,10 +843,94 @@ export function createHub(opts: HubOptions): Hub {
    */
   const liveExternalIds = new Set<string>()
   const resuming = new Map<string, Promise<void>>()
+  // Each adapter has its own native ID namespace, including when two use UUIDs.
+  const nativeKey = (agentId: AgentId, externalId: string): string => JSON.stringify([agentId, externalId])
 
   /** Whether the adapter can act on this session without resuming it first. */
   const isLive = (record: SessionRecord): boolean =>
-    record.externalId !== null && liveExternalIds.has(record.externalId)
+    record.externalId !== null && liveExternalIds.has(nativeKey(record.agentId, record.externalId))
+
+  const claudeReleases = new Map<string, Promise<void>>()
+  const claudeAdmissions = new Map<string, Promise<void>>()
+  const claudeTurns = new Map<string, Promise<void>>()
+
+  // Reserve before the first await: a handoff and a prompt must never acquire the same transcript.
+  const withClaudeAdmission = <T>(externalId: string, work: () => Promise<T>): Promise<T> => {
+    const key = externalId.toLowerCase()
+    const previous = claudeAdmissions.get(key) ?? Promise.resolve()
+    const result = previous.then(() => {
+      assertAccepting('a Claude session operation')
+      return work()
+    })
+    const settled = result.then(() => {}, () => {})
+    claudeAdmissions.set(key, settled)
+    void settled.then(() => {
+      if (claudeAdmissions.get(key) === settled) claudeAdmissions.delete(key)
+    })
+    return result
+  }
+
+  const withSessionAdmission = <T>(sessionId: string, work: () => Promise<T>): Promise<T> => {
+    const record = opts.store.getSession(sessionId)
+    if (!record?.externalId || record.agentId !== claudeAgent?.id) return work()
+    return withClaudeAdmission(record.externalId, work)
+  }
+
+  const closeClaudeAndWait = async (record: SessionRecord, id: string, onTimeout: () => void): Promise<void> => {
+    const before = await readClaudeHolders(claude, id).catch((error: unknown) => {
+      opts.logger.warn('关闭 Claude 会话前读取进程登记失败', { id, error: errorMessage(error) })
+      return []
+    })
+    const timer = setTimeout(onTimeout, 10_000)
+    try {
+      await sessionAdapter(record).closeSession(id)
+    } finally {
+      clearTimeout(timer)
+    }
+    liveExternalIds.delete(nativeKey(record.agentId, id))
+    const pendingPids = new Set(before.map(holder => holder.pid))
+    const deadline = Date.now() + (claude.releaseWaitMs ?? 5000)
+    while (pendingPids.size > 0) {
+      const holders = await readClaudeHolders(claude, id)
+      const registered = new Set(holders.map(holder => holder.pid))
+      for (const pid of pendingPids) if (!registered.has(pid)) pendingPids.delete(pid)
+      if (!pendingPids.size) break
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) {
+        opts.logger.warn('关闭 Claude 会话后进程仍在登记', { id, pids: [...pendingPids] })
+        break
+      }
+      await delay(Math.min(100, remaining))
+    }
+  }
+
+  const releaseClaude = (record: SessionRecord): Promise<void> => {
+    const id = externalIdFor(record)
+    const pending = claudeReleases.get(id)
+    if (pending) return pending
+    if (!isLive(record)) return Promise.resolve()
+    const release = new Promise<void>((resolve, reject) => {
+      const onTimeout = () => reject(new TridentError('adapter_failed', '关闭 Claude 会话等待 10 秒后超时'))
+      // The caller's deadline cannot cancel ACP. Keep even a timed-out release until the real close settles.
+      void closeClaudeAndWait(record, id, onTimeout).finally(() => claudeReleases.delete(id)).then(resolve, reject)
+    })
+    claudeReleases.set(id, release)
+    return release
+  }
+
+  const hasIdleClaudeHold = (record: SessionRecord): boolean =>
+    isShared(record) && record.status !== 'running' && record.status !== 'closed'
+    && isLive(record) && !claudeTurns.has(externalIdFor(record))
+
+  const checkClaudeHolders = async (id: string, afterResume = false): Promise<void> => {
+    const holders = await readClaudeHolders(claude, id)
+    const holder = holders.find(h => !afterResume || (h.entrypoint !== null && !h.entrypoint.startsWith('sdk-')))
+    if (!holder) return
+    const message = holder.entrypoint === 'claude-desktop'
+      ? `这条对话正被 Claude 桌面版占用（进程 ${holder.pid}）。到桌面版里继续，或在桌面版里关掉这条对话后再发。`
+      : `这条对话正被另一个 Claude 进程（${holder.entrypoint ?? '未知来源'}，进程 ${holder.pid}）占用。请先在那里关闭这条对话后再发。`
+    throw new TridentError('conflict', message)
+  }
 
   /**
    * Refuses a working directory no agent should be pointed at — see
@@ -772,9 +969,10 @@ export function createHub(opts: HubOptions): Hub {
   /** Brings a session from before the last restart back into its adapter. */
   const ensureLive = (record: SessionRecord): Promise<void> => {
     const externalId = externalIdFor(record)
-    if (liveExternalIds.has(externalId)) return Promise.resolve()
+    const key = nativeKey(record.agentId, externalId)
+    if (liveExternalIds.has(key)) return Promise.resolve()
     // A double-click on 发送 must not resume the same session twice.
-    const inFlight = resuming.get(externalId)
+    const inFlight = resuming.get(key)
     if (inFlight) return inFlight
 
     const task = (async () => {
@@ -837,16 +1035,16 @@ export function createHub(opts: HubOptions): Hub {
             })
           })
         }
-        liveExternalIds.add(externalId)
+        liveExternalIds.add(key)
       } catch (error) {
         if (agentAdapter.descriptor.kind === 'gemini' || agentAdapter.descriptor.transport === 'antigravity-exec') {
           await releaseIsolatedAdapter(record.id).catch(logWarn)
         }
         throw error
       }
-    })().finally(() => resuming.delete(externalId))
+    })().finally(() => resuming.delete(key))
 
-    resuming.set(externalId, task)
+    resuming.set(key, task)
     return task
   }
 
@@ -862,6 +1060,18 @@ export function createHub(opts: HubOptions): Hub {
   const ensureUsable = async (record: SessionRecord): Promise<void> => {
     await checkSessionDirectory(record)
     await ensureLive(record)
+  }
+
+  const settingsAdapter = async (record: SessionRecord): Promise<AgentAdapter | null> => {
+    if (!isShared(record)) {
+      await ensureUsable(record)
+      return sessionAdapter(record)
+    }
+    const held = (): boolean => record.status !== 'closed' && isLive(record) && !claudeReleases.has(externalIdFor(record))
+    if (!held()) return null
+    await checkSessionDirectory(record)
+    // A turn may have released the adapter during the directory check.
+    return held() ? sessionAdapter(record) : null
   }
 
   const promptTitle = (content: ContentBlock[]): string | null => {
@@ -885,21 +1095,70 @@ export function createHub(opts: HubOptions): Hub {
     }
   }
 
-  const prompt = async (sessionId: string, text: string): Promise<{ promptId: string }> => {
-    assertAccepting('a new turn')
-    const record = session(sessionId)
-    if (record.status === 'running') {
-      throw new TridentError('session_busy', `Session is busy: ${sessionId}`)
+  const promptContent = (text: string, images: ImageInput[] | undefined, descriptor: AgentDescriptor): ContentBlock[] => {
+    if (typeof text !== 'string') throw new TridentError('bad_request', '消息文字必须是字符串。')
+    if (images !== undefined && !Array.isArray(images)) throw new TridentError('bad_request', '图片列表必须是数组。')
+    if (images && images.length > 6) throw new TridentError('bad_request', '第 7 张图片超出限制，每条消息最多 6 张图片。')
+    const content: ContentBlock[] = text.trim() ? [{ type: 'text', text }] : []
+    const maxBytes = 5_000_000
+    for (const [index, image] of (images ?? []).entries()) {
+      const invalid = (reason: string) => new TridentError('bad_request', `第 ${index + 1} 张图片${reason}。`)
+      if (!image || !['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(image.mimeType)) {
+        throw invalid('格式暂不支持，仅支持 PNG、JPEG、WebP 和 GIF')
+      }
+      const { data } = image
+      if (typeof data !== 'string' || !data.length) throw invalid('缺少有效的 base64 数据')
+      if (data.length > 4 * Math.ceil(maxBytes / 3)) throw invalid('超过 5 MB 大小限制')
+      // Node's decoder also accepts whitespace, ignored characters and URL-safe input.
+      const bytes = Buffer.from(data, 'base64')
+      if (bytes.toString('base64') !== data) throw invalid('不是合法的 base64 数据')
+      if (bytes.length > maxBytes) throw invalid('超过 5 MB 大小限制')
+      content.push({ type: 'image', mimeType: image.mimeType, data })
     }
+    if (!content.length) throw new TridentError('bad_request', '请填写文字或添加图片。')
+    if (images?.length && descriptor.acceptsImages !== true) {
+      throw new TridentError('not_supported', `${descriptor.label} 暂不收图，请发送文字。`)
+    }
+    return content
+  }
 
+  const startTurn = async (
+    record: SessionRecord, text: string, promptOpts?: { from?: MessageFrom; images?: ImageInput[] }, onAccepted?: () => void,
+  ): Promise<{ promptId: string }> => {
+    const sessionId = record.id
+    if (record.status === 'running') throw new TridentError('session_busy', `Session is busy: ${sessionId}`)
+    const content = promptContent(text, promptOpts?.images, adapter(record.agentId).descriptor)
     const agentAdapter = sessionAdapter(record)
     const externalId = externalIdFor(record)
+    const shared = isShared(record)
+    // cancel can publish idle before its turn has actually finished.
+    if (shared) await claudeTurns.get(externalId)
+    // A shared session closed while its turn waited must not write; an ordinary Claude session that
+    // was already closed keeps resuming on a new message, as every other agent's does.
+    if (record.agentId === claudeAgent?.id && session(sessionId).status === 'closed' && (shared || record.status !== 'closed')) {
+      throw new TridentError('session_not_found', shared ? '会话已关闭，请重新接入这条 Claude 对话。' : '会话在这一轮开始前被关闭了。')
+    }
+    if (shared) {
+      await releaseClaude(record)
+      await checkClaudeHolders(externalId)
+      assertAccepting('a new turn')
+    }
     // Before anything is written: a session whose directory is refused, or that
     // cannot be resumed, should fail here, not after its message has already
     // been appended to the transcript.
     await ensureUsable(record)
+    if (shared) {
+      try {
+        await checkClaudeHolders(externalId, true)
+        assertAccepting('a new turn')
+      } catch (error) {
+        await releaseClaude(record).catch((releaseError: unknown) => {
+          opts.logger.warn('恢复后放开 Claude 会话失败', { sessionId, error: errorMessage(releaseError) })
+        })
+        throw error
+      }
+    }
     const promptId = newPromptId()
-    const content: ContentBlock[] = [{ type: 'text', text }]
 
     const defaultTitle = pendingDefaultTitles.get(sessionId)
     pendingDefaultTitles.delete(sessionId)
@@ -913,8 +1172,11 @@ export function createHub(opts: HubOptions): Hub {
       sessionId,
       role: 'user',
       content,
+      ...(promptOpts?.from && { from: promptOpts.from }),
     })
     emitSessionEvent(sessionId, { kind: 'turn.start', sessionId, promptId })
+    // Consume an accepted parked draft before the adapter can receive it, including across a restart.
+    onAccepted?.()
 
     // The turn is fire-and-forget for the caller, but shutdown must still be able
     // to wait for its completion handler — that handler is what writes `turn.end`,
@@ -922,14 +1184,7 @@ export function createHub(opts: HubOptions): Hub {
     const completion = Promise.resolve()
       .then(() => agentAdapter.prompt(externalId, content))
       .then(
-        ({ stopReason }) => {
-          emitSessionEvent(sessionId, {
-            kind: 'turn.end',
-            sessionId,
-            promptId,
-            stopReason,
-          })
-        },
+        ({ stopReason }) => stopReason,
         (error: unknown) => {
           const tridentError = TridentError.from(error, 'adapter_failed')
           // Preserve agy's stderr in a log, but never feed tool diagnostics
@@ -955,14 +1210,29 @@ export function createHub(opts: HubOptions): Hub {
             ...(tridentError.detail && typeof tridentError.detail === 'object' && 'quota' in tridentError.detail
               ? { quota: tridentError.detail.quota as Extract<TridentEvent, { kind: 'error' }>['quota'] } : {}),
           }, promptId)
-          emitSessionEvent(sessionId, {
-            kind: 'turn.end',
-            sessionId,
-            promptId,
-            stopReason: 'error',
-          })
+          return 'error'
         },
       )
+      .finally(async () => {
+        if (claudeTurns.get(externalId) === completion) {
+          // Adoption can tag a session while its original, unshared turn is running.
+          const current = opts.store.getSession(sessionId)
+          if (!current || current.status === 'closed' || isShared(current)) {
+            await releaseClaude(record).catch((error: unknown) => {
+              opts.logger.warn('这一轮结束后释放 Claude 会话失败', { sessionId, error: errorMessage(error) })
+              // This is a handoff error. Preserve the prompt's own failure and stop reason.
+              appendAndPublish(sessionId, {
+                kind: 'error', sessionId, code: 'adapter_failed',
+                message: `这一轮已结束，但 Trident 没能放开这条 Claude 对话的进程（${errorMessage(error)}）。下一轮会重试；在那之前桌面版打不开它。`,
+              })
+            })
+          }
+          claudeTurns.delete(externalId)
+        }
+      })
+      .then(stopReason => {
+        emitSessionEvent(sessionId, { kind: 'turn.end', sessionId, promptId, stopReason })
+      })
       .catch((error: unknown) => {
         opts.logger.error('Failed to record prompt completion', {
           sessionId,
@@ -971,9 +1241,86 @@ export function createHub(opts: HubOptions): Hub {
       })
 
     inFlightTurns.add(completion)
+    if (record.agentId === claudeAgent?.id) claudeTurns.set(externalId, completion)
     void completion.catch(() => undefined).finally(() => inFlightTurns.delete(completion))
 
     return { promptId }
+  }
+
+  const prompt: Hub['prompt'] = async (sessionId, text, promptOpts) => {
+    assertAccepting('a new turn')
+    return withSessionAdmission(sessionId, () => startTurn(session(sessionId), text, promptOpts))
+  }
+
+  const editableParkedSession = (id: string): SessionRecord => {
+    assertAccepting('a parked prompt change')
+    if (sendingParkedSessions.has(id)) throw new TridentError('session_busy', '这条暂存消息正在发送。')
+    return session(id)
+  }
+
+  const sendParkedPrompt = async (id: string): Promise<void> => {
+    const initial = opts.store.getSession(id)
+    if (initial?.parkedPrompt?.error !== null) {
+      waitingParkedSessions.delete(id)
+      return
+    }
+    const parked = initial.parkedPrompt
+    const sessionWithSameDraft = (): SessionRecord | null => {
+      const current = opts.store.getSession(id)
+      const draft = current?.parkedPrompt
+      if (!current || !isShared(current) || current.externalId !== initial.externalId || draft?.error !== null
+        || draft.parkedAt !== parked.parkedAt || draft.text !== parked.text) return null
+      return current
+    }
+
+    // `error` only says the last turn failed (a quota stop, say); the next one may well go through.
+    const sendable = (record: SessionRecord | null): record is SessionRecord =>
+      record !== null && (record.status === 'idle' || record.status === 'error')
+    await withSessionAdmission(id, async () => {
+      const record = sessionWithSameDraft()
+      if (!sendable(record)) return
+      if (claudeTurns.has(externalIdFor(record))) return
+      try {
+        // A close still settling from an earlier attempt is the hub's own trouble, not the owner's
+        // message: keep it waiting and try again on a later pass. Always asked, because a late
+        // close can have cleared the live mark while its earlier timeout is still the answer.
+        try {
+          await releaseClaude(record)
+        } catch (error) {
+          opts.logger.warn('发送暂存消息前没能放开 Claude 会话', { sessionId: id, error: errorMessage(error) })
+          return
+        }
+        await checkClaudeHolders(externalIdFor(record))
+        // The owner can replace or take back the draft during either registry read.
+        const latest = sessionWithSameDraft()
+        if (!sendable(latest) || disposing) return
+        sendingParkedSessions.add(id)
+        await startTurn(latest, parked.text, undefined, () => publishSessionUpdate(id, { parkedPrompt: null }))
+      } catch (error) {
+        if (error instanceof TridentError && (error.code === 'conflict' || error.code === 'session_busy')) return
+        if (!disposing && sessionWithSameDraft()) {
+          publishSessionUpdate(id, { parkedPrompt: { ...parked, error: errorMessage(error) } })
+        }
+      } finally {
+        sendingParkedSessions.delete(id)
+      }
+    })
+  }
+
+  const sendParkedPrompts = (): Promise<void> => {
+    if (disposing || waitingParkedSessions.size === 0) return Promise.resolve()
+    // A pass starts what is not already under way and waits only for that: an attempt stuck on one
+    // conversation (a resume that never answers) holds up neither other sessions nor later passes.
+    const attempts = Array.from(waitingParkedSessions)
+      .filter(id => !parkedAttempts.has(id))
+      .map(id => {
+        const attempt = sendParkedPrompt(id).catch((error: unknown) => {
+          if (!disposing) opts.logger.warn('检查暂存消息失败', { sessionId: id, error: errorMessage(error) })
+        }).finally(() => parkedAttempts.delete(id))
+        parkedAttempts.set(id, attempt)
+        return attempt
+      })
+    return Promise.all(attempts).then(() => {})
   }
 
   // Probing spawns `--version` for every agent, which costs seconds. The UI asks
@@ -1103,10 +1450,27 @@ export function createHub(opts: HubOptions): Hub {
     healthRefreshTimer.unref?.()
   }
 
+  const parkedPollMs = claude.parkedPollMs ?? 5000
+  if (parkedPollMs > 0) {
+    parkedTimer = setInterval(sendParkedPrompts, parkedPollMs)
+    parkedTimer.unref?.()
+  }
+
   const stallWarnMs = opts.stallWarnMs ?? 120_000
   if (stallWarnMs > 0) {
-    stallWarnTimer = setInterval(() => {
-      const now = Date.now()
+    const interval = Math.min(WAKE_CHECK_INTERVAL_MS, Math.max(10, stallWarnMs / 4))
+    let lastCheck = stallClock.now()
+    stopStallChecks = stallClock.every(interval, () => {
+      const now = stallClock.now()
+      const woke = now - lastCheck > interval + WAKE_CHECK_SLACK_MS
+      lastCheck = now
+      if (woke) {
+        for (const tracked of stalledTurns.values()) {
+          tracked.lastProgressAt = now
+          tracked.notices = 0
+        }
+        return
+      }
       for (const [sessionId, tracked] of stalledTurns) {
         try {
           const record = opts.store.getSession(sessionId)
@@ -1134,8 +1498,7 @@ export function createHub(opts: HubOptions): Hub {
           })
         }
       }
-    }, Math.max(10, stallWarnMs / 4))
-    stallWarnTimer.unref?.()
+    })
   }
 
   const beginDispose = (): void => {
@@ -1144,19 +1507,116 @@ export function createHub(opts: HubOptions): Hub {
       clearInterval(healthRefreshTimer)
       healthRefreshTimer = undefined
     }
-    if (stallWarnTimer !== undefined) {
-      clearInterval(stallWarnTimer)
-      stallWarnTimer = undefined
+    stopStallChecks?.()
+    stopStallChecks = undefined
+    if (parkedTimer !== undefined) {
+      clearInterval(parkedTimer)
+      parkedTimer = undefined
     }
+  }
+
+  const checkNativeId = (id: string): void => {
+    if (!isClaudeNativeId(id)) throw new TridentError('bad_request', 'Claude 对话 ID 必须是 UUID。')
+  }
+
+  const claudeInfo = async (nativeId: string) => {
+    const info = await claude.sdk.getSessionInfo(nativeId)
+    if (!info) throw new TridentError('session_not_found', `找不到 Claude 对话：${nativeId}`)
+    return info
+  }
+
+  const openClaudeUrl = async (nativeId: string): Promise<ClaudeDesktopOpen> => {
+    assertAccepting('a Claude desktop handoff')
+    const url = `claude://resume?session=${nativeId}`
+    return { url, opened: await claude.openUrl(url) }
+  }
+
+  const findClaudeBinding = (agentId: AgentId, nativeId: string): SessionRecord | undefined => {
+    const key = nativeId.toLowerCase()
+    const matching = opts.store.listSessions({ agentId }).filter(s => s.externalId?.toLowerCase() === key)
+    return matching.find(s => s.status !== 'closed') ?? matching[0]
+  }
+
+  const checkClaudeSharingEligibility = (record: SessionRecord, action: 'adopt' | 'share'): void => {
+    if (record.agentId !== claudeAgent?.id) throw new TridentError('bad_request', '只有 Claude Code 会话可以交给桌面版。')
+    if (action === 'share') {
+      if (record.status === 'running' || (record.externalId && claudeTurns.has(record.externalId))) {
+        throw new TridentError('session_busy', '请等这一轮结束后再交给桌面版。')
+      }
+      if (record.status === 'closed') throw new TridentError('bad_request', '会话已关闭。')
+    }
+    if (record.leadTaskId || record.tags.some(tag => tag.startsWith('task:'))) {
+      throw new TridentError('bad_request', '任务会话不能和桌面版共用。')
+    }
+  }
+
+  const bindExisting = (binding: SessionRecord): Promise<SessionRecord> => {
+    const id = externalIdFor(binding)
+    return withClaudeAdmission(id, async () => {
+      const initial = session(binding.id)
+      checkClaudeSharingEligibility(initial, 'adopt')
+      if (!await claude.sdk.getSessionInfo(id)) throw new TridentError('bad_request', '这条会话还没有对话记录。')
+      await checkSessionDirectory(initial)
+      // Tag edits and turn completion may have changed the record while validation was pending.
+      const record = session(binding.id)
+      checkClaudeSharingEligibility(record, 'adopt')
+      const patch: Partial<SessionRecord> = {}
+      if (record.status === 'closed') patch.status = 'idle'
+      if (!isShared(record)) {
+        patch.tags = [...record.tags, CLAUDE_SHARED_TAG]
+        patch.externalId = id
+      }
+      if (Object.keys(patch).length) publishSessionUpdate(record.id, patch)
+      if (record.status !== 'running' && !claudeTurns.has(id)) await releaseClaude(record)
+      return session(record.id)
+    })
+  }
+
+  const shareableClaudeSession = (sessionId: string): SessionRecord => {
+    const record = session(sessionId)
+    checkClaudeSharingEligibility(record, 'share')
+    if (!record.externalId || !isClaudeNativeId(record.externalId)) throw new TridentError('bad_request', '先聊一轮再交给桌面版。')
+    return record
+  }
+
+  const shareWithClaudeDesktop = async (sessionId: string): Promise<{ session: SessionRecord } & ClaudeDesktopOpen> => {
+    const record = shareableClaudeSession(sessionId)
+    const nativeId = externalIdFor(record)
+    if (!isShared(record)) publishSessionUpdate(sessionId, { tags: [...record.tags, CLAUDE_SHARED_TAG], externalId: nativeId })
+    await releaseClaude(record)
+    const desktop = await readDesktopRecords(claude)
+    const listed = desktop?.has(nativeId.toLowerCase())
+    if (!listed) await checkClaudeHolders(nativeId)
+    const current = shareableClaudeSession(sessionId)
+    if (listed === false) await claude.sdk.renameSession(nativeId, current.title)
+    const result = await openClaudeUrl(nativeId)
+    return { session: session(sessionId), ...result }
+  }
+
+  const closeSession = async (sessionId: string): Promise<void> => {
+    const record = session(sessionId)
+    stalledTurns.delete(sessionId)
+    currentPromptIds.delete(sessionId)
+    try {
+      if (isLive(record) && record.status !== 'closed') {
+        if (record.agentId === claudeAgent?.id) await releaseClaude(record)
+        else await sessionAdapter(record).closeSession(externalIdFor(record))
+      }
+    } finally {
+      await releaseIsolatedAdapter(sessionId)
+    }
+    const parked = session(sessionId).parkedPrompt
+    publishSessionUpdate(sessionId, {
+      status: 'closed',
+      ...(parked?.error === null ? { parkedPrompt: { ...parked, error: '会话已关闭，没有发出' } } : {}),
+    })
   }
 
   return {
     repoRoot: opts.repoRoot,
     descriptors,
     adapter,
-    models(agentId) {
-      return adapter(agentId).advertisedModels?.() ?? opts.store.getAgentModels(agentId)
-    },
+    models,
     efforts(agentId) {
       return adapter(agentId).advertisedEfforts?.() ?? opts.store.getAgentEfforts(agentId)
     },
@@ -1171,12 +1631,111 @@ export function createHub(opts: HubOptions): Hub {
         mergeObservedFailure(reading, observedAuthFailures.get(reading.id))
       ))
     },
+    async claudeConversations() {
+      const agentId = requireClaude()
+      const infos = await claude.sdk.listSessions()
+      return describeClaudeConversations(claude, infos, opts.store.listSessions({ agentId }))
+    },
+    async claudeHolders(nativeId) {
+      const agentId = requireClaude()
+      checkNativeId(nativeId)
+      // Concurrent reads of one conversation share one admission slot, so polls never queue up behind turns.
+      const key = nativeId.toLowerCase()
+      // Callers wait at most 10 s: a turn whose resume never answers must not pile up requests.
+      const answer = (read: Promise<ClaudeHolder[]>): Promise<ClaudeHolder[]> => new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new TridentError('timeout', '暂时查不到这条对话的占用情况，稍后再试。')), 10_000)
+        timer.unref?.()
+        read.then(resolve, reject).finally(() => clearTimeout(timer))
+      })
+      const pending = holderReads.get(key)
+      if (pending) return answer(pending)
+      const read = withClaudeAdmission(nativeId, async () => {
+        const held = opts.store.listSessions({ agentId }).find(record =>
+          record.externalId?.toLowerCase() === key && hasIdleClaudeHold(record))
+        if (held) {
+          await releaseClaude(held).catch((error: unknown) => {
+            opts.logger.warn('查占用时放开 Claude 会话失败', { sessionId: held.id, error: errorMessage(error) })
+          })
+        }
+        return readClaudeHolders(claude, nativeId)
+      }).finally(() => holderReads.delete(key))
+      holderReads.set(key, read)
+      return answer(read)
+    },
+    async claudeConversation(nativeId, historyOpts) {
+      const agentId = requireClaude()
+      checkNativeId(nativeId)
+      const info = await claudeInfo(nativeId)
+      const [[conversation], messages] = await Promise.all([
+        describeClaudeConversations(claude, [info], opts.store.listSessions({ agentId })),
+        claude.sdk.getSessionMessages(nativeId, { includeSystemMessages: true }),
+      ])
+      return { conversation, ...historyEvents(info.sessionId, messages, historyOpts?.limit) }
+    },
+    async adoptClaudeConversation(nativeId, openedBy) {
+      assertAccepting('a Claude conversation')
+      const agentId = requireClaude()
+      checkNativeId(nativeId)
+      const existing = findClaudeBinding(agentId, nativeId)
+      if (existing) return bindExisting(existing)
+      const info = await claudeInfo(nativeId)
+      if (!info.cwd) throw new TridentError('bad_request', '这条 Claude 对话没有工作目录。')
+      const cwd = await checkWorkingDirectory(info.cwd)
+      assertAccepting('a Claude conversation')
+      // The SDK and directory checks yield; a concurrent adopter may already have published the binding.
+      const concurrent = findClaudeBinding(agentId, nativeId)
+      if (concurrent) return bindExisting(concurrent)
+      const record = opts.store.createSession({
+        id: newSessionId(), agentId, externalId: info.sessionId, cwd, title: conversationTitle(info),
+        status: 'idle', model: null, effort: null, lastStopReason: null, error: null,
+        tags: [...withOpener([], openedBy), CLAUDE_SHARED_TAG],
+        access: 'workspace-write', hubTools: true, leadTaskId: null, resumeId: null,
+      })
+      publishCreated(record)
+      return record
+    },
+    async openInClaudeDesktop(nativeId) {
+      const agentId = requireClaude()
+      checkNativeId(nativeId)
+      assertAccepting('a Claude desktop handoff')
+      return withClaudeAdmission(nativeId, async () => {
+        const info = await claudeInfo(nativeId.toLowerCase())
+        const binding = findClaudeBinding(agentId, info.sessionId)
+        if (!binding || binding.status === 'closed') return openClaudeUrl(info.sessionId)
+        const { url, opened } = await shareWithClaudeDesktop(binding.id)
+        return { url, opened }
+      })
+    },
+    async shareWithClaudeDesktop(sessionId) {
+      assertAccepting('a Claude desktop handoff')
+      requireClaude()
+      const nativeId = externalIdFor(shareableClaudeSession(sessionId))
+      return withClaudeAdmission(nativeId, async () => {
+        if (!await claude.sdk.getSessionInfo(nativeId)) throw new TridentError('bad_request', '先聊一轮再交给桌面版。')
+        return shareWithClaudeDesktop(sessionId)
+      })
+    },
+    async parkPrompt(sessionId, text) {
+      const record = editableParkedSession(sessionId)
+      if (!isShared(record) || record.status === 'closed') {
+        throw new TridentError('bad_request', '只能在尚未关闭的共享 Claude 会话里暂存消息。')
+      }
+      if (typeof text !== 'string' || !text.trim()) throw new TridentError('bad_request', '暂存消息不能为空。')
+      return publishSessionUpdate(sessionId, { parkedPrompt: { text, parkedAt: Date.now(), error: null } })
+    },
+    async unparkPrompt(sessionId) {
+      const record = editableParkedSession(sessionId)
+      publishSessionUpdate(sessionId, { parkedPrompt: null })
+      return { text: record.parkedPrompt?.text ?? null }
+    },
+    sendParkedPrompts,
     async createSession(agentId, createOpts, signal) {
       throwIfSessionCreateCancelled(signal)
       assertAccepting('a new session')
       assertSessionScope(createOpts)
       const descriptor = adapter(agentId).descriptor
       assertGeminiSessionOptions(descriptor, createOpts, supportsGeminiSandbox(descriptor))
+      const tags = withoutSharedTag(createOpts.tags ?? [])
       const id = newSessionId()
       // Before the runtime starts or hears about the session: a refused
       // directory must never reach an agent, and nothing is recorded for it.
@@ -1184,7 +1743,7 @@ export function createHub(opts: HubOptions): Hub {
       // one every later turn is checked against.
       const cwd = await waitForSessionCreateStep(checkWorkingDirectory(createOpts.cwd), signal)
       throwIfSessionCreateCancelled(signal)
-      const agentAdapter = sessionAdapter({ id, cwd, agentId, tags: createOpts.tags ?? [],
+      const agentAdapter = sessionAdapter({ id, cwd, agentId, tags,
         access: createOpts.access ?? 'workspace-write', hubTools: createOpts.hubTools ?? true })
       // Starting is shared by every session on an ACP adapter. The caller may
       // stop waiting, but its signal must not kill the process other callers use.
@@ -1192,7 +1751,7 @@ export function createHub(opts: HubOptions): Hub {
       try {
         await waitForSessionCreateStep(agentAdapter.start(), signal)
         throwIfSessionCreateCancelled(signal)
-        created = await agentAdapter.createSession({ ...createOpts, cwd }, signal)
+        created = await agentAdapter.createSession({ ...createOpts, cwd, tags }, signal)
       } catch (error) {
         if (descriptor.kind === 'gemini' || descriptor.transport === 'antigravity-exec') {
           // A dedicated process has no other session whose turn shutdown could interrupt.
@@ -1217,7 +1776,7 @@ export function createHub(opts: HubOptions): Hub {
         if (created.models.length > 0) opts.store.saveAgentModels(agentId, created.models)
         if (created.efforts.length > 0) opts.store.saveAgentEfforts(agentId, created.efforts)
       }
-      liveExternalIds.add(created.externalId)
+      liveExternalIds.add(nativeKey(agentId, created.externalId))
       const record = opts.store.createSession({
         id,
         agentId,
@@ -1229,20 +1788,14 @@ export function createHub(opts: HubOptions): Hub {
         effort: created.effort,
         lastStopReason: null,
         error: null,
-        tags: createOpts.tags ?? [],
+        tags,
         access: createOpts.access ?? 'workspace-write',
         hubTools: createOpts.hubTools ?? true,
         leadTaskId: createOpts.leadTaskId ?? null,
         resumeId: null,
       })
       if (createOpts.title === undefined) pendingDefaultTitles.set(record.id, record.title)
-      appendAndPublish(record.id, {
-        kind: 'session.created',
-        sessionId: record.id,
-        agentId,
-        cwd: record.cwd,
-        title: record.title,
-      })
+      publishCreated(record)
       if (descriptor.transport === 'antigravity-exec') {
         // The existing model update refreshes an already-open Studio before the first turn.
         publishSessionUpdate(record.id, { model: record.model, effort: record.effort ?? null })
@@ -1273,7 +1826,7 @@ export function createHub(opts: HubOptions): Hub {
       const onAbort = (): void => rejectEnd(new TridentError('cancelled', 'Event wait cancelled'))
       let ended: StoredEvent | null = null
       try {
-        const started = await prompt(sessionId, text)
+        const started = await prompt(sessionId, text, waitOpts)
         promptId = started.promptId
         const bufferedEnd = buffered.get(promptId)
         if (bufferedEnd !== undefined) {
@@ -1326,54 +1879,54 @@ export function createHub(opts: HubOptions): Hub {
       }
     },
     async closeSession(sessionId) {
-      const record = session(sessionId)
-      stalledTurns.delete(sessionId)
-      currentPromptIds.delete(sessionId)
-      // Nothing to close in the adapter for a session it never held this run.
-      try {
-        if (isLive(record) && record.status !== 'closed') await sessionAdapter(record).closeSession(externalIdFor(record))
-      } finally {
-        await releaseIsolatedAdapter(sessionId)
-      }
-      publishSessionUpdate(sessionId, { status: 'closed' })
+      await withSessionAdmission(sessionId, () => closeSession(sessionId))
     },
 
     async deleteSession(sessionId) {
-      // Best-effort close: a session whose agent already died must still be
-      // removable, or a crashed process leaves a row the user cannot get rid of.
-      try {
-        await this.closeSession(sessionId)
-      } catch (error) {
-        opts.logger.warn('删除会话前的关闭失败，继续删除记录', {
-          sessionId,
-          error: errorMessage(error),
-        })
-      }
-      opts.store.deleteSession(sessionId)
-      pendingDefaultTitles.delete(sessionId)
-      stalledTurns.delete(sessionId)
-      currentPromptIds.delete(sessionId)
-      publishTransient({ kind: 'session.updated', sessionId, patch: { status: 'closed' } })
+      await withSessionAdmission(sessionId, async () => {
+        // A session whose agent already died must still be removable.
+        try {
+          await closeSession(sessionId)
+        } catch (error) {
+          opts.logger.warn('删除会话前的关闭失败，继续删除记录', { sessionId, error: errorMessage(error) })
+        }
+        opts.store.deleteSession(sessionId)
+        waitingParkedSessions.delete(sessionId)
+        pendingDefaultTitles.delete(sessionId)
+        stalledTurns.delete(sessionId)
+        currentPromptIds.delete(sessionId)
+        publishTransient({ kind: 'session.updated', sessionId, patch: { status: 'closed' } })
+      })
     },
     async setModel(sessionId, model) {
       assertAccepting('a model change')
-      const record = session(sessionId)
-      await ensureUsable(record)
-      const agentAdapter = sessionAdapter(record)
-      await agentAdapter.setModel(externalIdFor(record), model)
-      if (agentAdapter.descriptor.transport === 'antigravity-exec') return
-      const efforts = adapter(record.agentId).advertisedEfforts?.() ?? opts.store.getAgentEfforts(record.agentId)
-      const selectedEffort = efforts?.find((option) => option.value === record.effort)
-      const effortUnsupported = selectedEffort?.models !== undefined
-        && !selectedEffort.models.includes(model)
-      publishSessionUpdate(sessionId, effortUnsupported ? { model, effort: null } : { model })
+      await withSessionAdmission(sessionId, async () => {
+        const record = session(sessionId)
+        const agentAdapter = await settingsAdapter(record)
+        if (agentAdapter) {
+          await agentAdapter.setModel(externalIdFor(record), model)
+          if (agentAdapter.descriptor.transport === 'antigravity-exec') return
+        } else {
+          const catalog = models(record.agentId)
+          if (catalog && !catalog.some(option => option.value === model)) {
+            throw new TridentError('bad_request', `Claude 当前的模型列表中没有「${model}」。`)
+          }
+        }
+        const efforts = adapter(record.agentId).advertisedEfforts?.() ?? opts.store.getAgentEfforts(record.agentId)
+        const selectedEffort = efforts?.find((option) => option.value === record.effort)
+        const effortUnsupported = selectedEffort?.models !== undefined
+          && !selectedEffort.models.includes(model)
+        publishSessionUpdate(sessionId, effortUnsupported ? { model, effort: null } : { model })
+      })
     },
     async setEffort(sessionId, effort) {
       assertAccepting('an effort change')
-      const record = session(sessionId)
-      await ensureUsable(record)
-      await sessionAdapter(record).setEffort(externalIdFor(record), effort)
-      publishSessionUpdate(sessionId, { effort })
+      await withSessionAdmission(sessionId, async () => {
+        const record = session(sessionId)
+        const agentAdapter = await settingsAdapter(record)
+        if (agentAdapter) await agentAdapter.setEffort(externalIdFor(record), effort)
+        publishSessionUpdate(sessionId, { effort })
+      })
     },
     async renameSession(sessionId, title) {
       assertAccepting('a rename')
@@ -1393,7 +1946,8 @@ export function createHub(opts: HubOptions): Hub {
       // Tags are record-only metadata, so a closed session does not need an
       // adapter process to be started or resumed.
       const record = session(sessionId)
-      const normalizedTags = normalizeSessionTags(tags)
+      const normalizedTags = normalizeSessionTags(withoutSharedTag(tags))
+      if (record.tags.includes(CLAUDE_SHARED_TAG)) normalizedTags.push(CLAUDE_SHARED_TAG)
       if (sameStrings(record.tags, normalizedTags)) return
       publishSessionUpdate(sessionId, { tags: normalizedTags })
     },
@@ -1440,6 +1994,7 @@ export function createHub(opts: HubOptions): Hub {
       // Only now are the turns settling; their completion handlers still have a
       // `turn.end` to write, so wait for them BEFORE dropping the subscriptions
       // and letting the caller close the store.
+      await Promise.allSettled([...parkedAttempts.values(), ...claudeAdmissions.values(), ...claudeReleases.values()])
       await Promise.allSettled([...inFlightTurns])
       inFlightTurns.clear()
 

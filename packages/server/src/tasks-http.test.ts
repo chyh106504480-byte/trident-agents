@@ -4,12 +4,13 @@ import { createServer, request as httpRequest } from 'node:http'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { describe, it, mock } from 'node:test'
-import { Readable } from 'node:stream'
+import { PassThrough, Readable } from 'node:stream'
 import type { Logger, TaskSupervisor, TridentCore } from '@trident/core'
 import { PROTOCOL_VERSION, TridentError } from '@trident/protocol'
 import type { OrgView, QuotaHold, QuotaUsage, TaskDetail, TaskRecord, TaskWaitResult } from '@trident/protocol'
-import { createHttpHandler } from './http.js'
+import { createHttpHandler, isAllowedHost } from './http.js'
 import { handleTaskRoute } from './tasks-http.js'
+import { attachWebSocket } from './ws.js'
 
 type Reply = { status: number; headers: Record<string, string | string[] | undefined>; body: string }
 type Call = { name: string; args: unknown[] }
@@ -201,7 +202,8 @@ describe('task HTTP routes', () => {
       const req = Readable.from([]) as unknown as IncomingMessage
       req.method = 'GET'
       req.url = `/api/tasks?${query}`
-      req.headers = { authorization: 'Bearer token', host: 'localhost' }
+      req.headers = { authorization: 'Bearer token', host: 'localhost:4317' }
+      Object.assign(req, { socket: { localPort: 4317 } })
       let body = ''
       const res = Object.assign(new EventEmitter(), {
         statusCode: 0,
@@ -232,8 +234,9 @@ describe('task HTTP routes', () => {
       const req = Readable.from([]) as unknown as IncomingMessage
       req.method = 'GET'
       req.url = path
-      req.headers = { host: 'localhost', 'x-trident-caller': 'unregistered',
+      req.headers = { host: 'localhost:4317', 'x-trident-caller': 'unregistered',
         ...(authorised ? { authorization: 'Bearer token' } : {}) }
+      Object.assign(req, { socket: { localPort: 4317 } })
       let body = ''
       const headers: Reply['headers'] = {}
       const res = Object.assign(new EventEmitter(), {
@@ -285,9 +288,10 @@ describe('task HTTP routes', () => {
       req.method = method
       req.url = path
       req.headers = {
-        authorization: 'Bearer token', host: 'localhost',
+        authorization: 'Bearer token', host: 'localhost:4317',
         ...(caller === undefined ? {} : { 'x-trident-caller': caller }),
       }
+      Object.assign(req, { socket: { localPort: 4317 } })
       let body = ''
       const headers: Reply['headers'] = {}
       const res = Object.assign(new EventEmitter(), {
@@ -347,7 +351,8 @@ describe('task HTTP routes', () => {
       const req = Readable.from([Buffer.from(JSON.stringify(body))]) as unknown as IncomingMessage
       req.method = 'POST'
       req.url = '/api/tasks/tsk_123/decision'
-      req.headers = { authorization: 'Bearer token', host: 'localhost', 'content-type': 'application/json' }
+      req.headers = { authorization: 'Bearer token', host: 'localhost:4317', 'content-type': 'application/json' }
+      Object.assign(req, { socket: { localPort: 4317 } })
       let result = ''
       const headers: Reply['headers'] = {}
       const res = Object.assign(new EventEmitter(), { statusCode: 0, setHeader(name: string, value: string) { headers[name] = value },
@@ -703,10 +708,10 @@ describe('effort HTTP routes', () => {
 })
 
 // Fixtures use fictional credentials and never invoke an installed model runtime.
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import childProcess, { ChildProcess, execFile, spawn } from 'node:child_process'
+import childProcess, { ChildProcess, execFile, spawn, spawnSync } from 'node:child_process'
 import { syncBuiltinESMExports } from 'node:module'
 import { promisify } from 'node:util'
 import { createAcpAdapter, createEventBus, createHub, createSessionStore, awaitGroupExit, signalTree, trackProcessTree, whenGroupGone } from '@trident/core'
@@ -1128,9 +1133,37 @@ describe('Gemini session OS sandbox', () => {
 })
 
 it('real Codex worker/reviewer file probes use the generated profiles without a model', { skip: process.platform !== 'darwin' }, async (t) => {
-  const codex = process.env.PATH?.split(':').map((dir) => join(dir, 'codex')).find((file) => existsSync(file))
-  assert.ok(codex, 'Codex must be installed for the sandbox probe')
-  const realCodex = realpathSync(codex)
+  const control = spawnSync('/usr/bin/sandbox-exec', ['-p', '(version 1)(allow default)(deny network*)', '/usr/bin/true'],
+    { encoding: 'utf8', timeout: GEMINI_LAUNCH_WAIT_MS })
+  if (control.status === 71 && /sandbox_apply: (Operation not permitted|Permission denied)/u.test(control.stderr)) {
+    t.skip('The outer macOS sandbox denied sandbox_apply before Codex lookup.')
+    return
+  }
+  assert.equal(control.status, 0, control.error?.message ?? control.stderr)
+  // The fixture prepends a fake Codex. Preserve the search path used by this preflight.
+  const hostPath = process.env.PATH
+  const version = spawnSync('codex', ['--version'], { encoding: 'utf8', timeout: GEMINI_LAUNCH_WAIT_MS })
+  const code = (version.error as NodeJS.ErrnoException | undefined)?.code
+  if (code === 'EPERM' || code === 'EACCES') {
+    t.skip('Access to the Codex executable was denied.')
+    return
+  }
+  assert.equal(version.status, 0, version.error?.message ?? version.stderr)
+  const sensitive = ['.trident', '.ssh', '.codex', '.claude', '.config/gh', 'Library/Keychains']
+    .map((name) => join(homedir(), name)).filter((dir) => {
+      try {
+        accessSync(dir, constants.R_OK)
+        return true
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'EPERM' || code === 'EACCES') return false
+        throw error
+      }
+    })
+  if (!sensitive.length) {
+    t.skip('No readable sensitive directory is available for the directory metadata probe.')
+    return
+  }
   const f = fixture()
   const adapters = ['workspace-write', 'read-only'].map((access, index) => createAcpAdapter({
     descriptor: f.descriptor, logger: createLogger([]), initTimeoutMs: GEMINI_LAUNCH_WAIT_MS,
@@ -1145,9 +1178,6 @@ it('real Codex worker/reviewer file probes use the generated profiles without a 
       }
     }
     const configs = captures(f.capture).filter((v) => v.kind === 'codex')
-    const sensitive = ['.trident', '.ssh', '.codex', '.claude', '.config/gh', 'Library/Keychains']
-      .map((name) => join(homedir(), name)).filter(existsSync)
-    assert.ok(sensitive.length > 0, 'The probe only opens existing directory metadata and never reads its contents')
     const links = sensitive.map((target, index) => {
       const link = join(f.cwd, `sensitive-link-${index}`)
       symlinkSync(target, link)
@@ -1171,10 +1201,10 @@ it('real Codex worker/reviewer file probes use the generated profiles without a 
         }));
       `
       try {
-        const { stdout } = await execFixture(realCodex, ['sandbox', '-P', profile, '-C', f.cwd, '--',
+        const { stdout } = await execFixture('codex', ['sandbox', '-P', profile, '-C', f.cwd, '--',
           '/usr/bin/env', '-u', 'CODEX_HOME', process.execPath, '-e', script], {
           // Two fresh execs (codex, then node), each of which can queue for seconds in the OS exec check under npm test.
-          cwd: f.cwd, env: call.env, timeout: 120_000,
+          cwd: f.cwd, env: { ...call.env, PATH: hostPath }, timeout: 120_000,
         })
         assert.deepEqual(JSON.parse(stdout), {
           workspace: profile === 'gemini_worker', state: true, outside: false,
@@ -1240,4 +1270,470 @@ it('Gemini ordinary sessions retain ask/deny and restore a deliberately cancelle
       await adapter.closeSession(created.externalId)
     } finally { try { await adapter.stop() } finally { f.restore() } }
   }
+})
+
+describe('session opener tags', () => {
+  const openerHandler = (calls: Call[]) => createHttpHandler({
+    core: {
+      tasks: createTasks([]),
+      logger: createLogger([]),
+      bus: { size: 0 },
+      store: {
+        getSession: (id: string) => id === 'ses_1' ? { id, agentId: 'codex', tags: ['opened-by:codex', 'old'] } : null,
+      },
+      hub: {
+        descriptors: [],
+        createSession: async (agentId: string, opts: { tags?: string[] }) => {
+          calls.push({ name: 'createSession', args: [agentId, opts.tags] })
+          return { id: 'ses_new', agentId, tags: opts.tags }
+        },
+        setSessionTags: async (...args: unknown[]) => { calls.push({ name: 'setSessionTags', args }) },
+        session: (id: string) => ({ id }),
+      },
+      orchestrator: {
+        relay: async (_req: unknown, origin: unknown) => {
+          calls.push({ name: 'relay', args: [origin] })
+          return { targetSessionId: 'ses_new' }
+        },
+        broadcast: async (_req: unknown, origin: unknown) => {
+          calls.push({ name: 'broadcast', args: [origin] })
+          return { results: [] }
+        },
+      },
+    } as unknown as TridentCore,
+    token: 'token',
+    webDist: null,
+    version: 'test',
+    cwdDefault: '/project',
+    authority: {
+      caller: async (req) => req.headers['x-trident-caller']
+        ? { kind: 'agent' as const, agentId: String(req.headers['x-trident-caller']) }
+        : { kind: 'owner' as const },
+      requireDirect: async () => {},
+      requireManage: async () => {},
+      requireOwner: () => {},
+    },
+  })
+
+  it('records who opened a session and ignores openers the request claims', async (context) => {
+    const calls: Call[] = []
+    let server: Awaited<ReturnType<typeof listen>>
+    try {
+      server = await listen(openerHandler(calls))
+    } catch (error) {
+      if (!listenDenied(error)) throw error
+      context.skip('sandbox does not permit listening on 127.0.0.1')
+      return
+    }
+    try {
+      const body = { agentId: 'codex', cwd: '/project', tags: ['keep', 'opened-by:owner'] }
+      assert.equal((await request(server.url, 'POST', '/api/sessions', { ...body, tags: ['keep', 'opened-by:codex'] })).status, 200)
+      assert.equal((await request(server.url, 'POST', '/api/sessions', body, 'claude')).status, 200)
+      // The caller's own tags keep the usual allowance; the opener does not use it up.
+      const many = { ...body, tags: Array.from({ length: 21 }, (_, index) => `tag-${index}`) }
+      assert.equal((await request(server.url, 'POST', '/api/sessions', many)).status, 400)
+      assert.equal((await request(server.url, 'POST', '/api/sessions', { ...body, tags: many.tags.slice(1) })).status, 200)
+      assert.deepEqual(calls.slice(2).map((call) => (call.args[1] as string[]).length), [21])
+      calls.splice(2)
+      assert.deepEqual(calls, [
+        { name: 'createSession', args: ['codex', ['keep', 'opened-by:owner']] },
+        { name: 'createSession', args: ['codex', ['keep', 'opened-by:claude']] },
+      ])
+    } finally {
+      await server.close()
+    }
+  })
+
+  it('keeps the recorded opener through tag edits', async (context) => {
+    const calls: Call[] = []
+    let server: Awaited<ReturnType<typeof listen>>
+    try {
+      server = await listen(openerHandler(calls))
+    } catch (error) {
+      if (!listenDenied(error)) throw error
+      context.skip('sandbox does not permit listening on 127.0.0.1')
+      return
+    }
+    try {
+      assert.equal((await request(server.url, 'PATCH', '/api/sessions/ses_1', { tags: ['archived', 'opened-by:owner'] })).status, 200)
+      assert.equal((await request(server.url, 'PATCH', '/api/sessions/ses_1', { tags: [] })).status, 200)
+      const twenty = Array.from({ length: 20 }, (_, index) => `tag-${index}`)
+      assert.equal((await request(server.url, 'PATCH', '/api/sessions/ses_1', { tags: twenty })).status, 200)
+      assert.deepEqual(calls, [
+        { name: 'setSessionTags', args: ['ses_1', ['archived', 'opened-by:codex']] },
+        { name: 'setSessionTags', args: ['ses_1', ['opened-by:codex']] },
+        { name: 'setSessionTags', args: ['ses_1', [...twenty, 'opened-by:codex']] },
+      ])
+    } finally {
+      await server.close()
+    }
+  })
+
+  it('passes the caller as the opener of relayed and broadcast sessions', async (context) => {
+    const calls: Call[] = []
+    let server: Awaited<ReturnType<typeof listen>>
+    try {
+      server = await listen(openerHandler(calls))
+    } catch (error) {
+      if (!listenDenied(error)) throw error
+      context.skip('sandbox does not permit listening on 127.0.0.1')
+      return
+    }
+    try {
+      assert.equal((await request(server.url, 'POST', '/api/relay', { fromSessionId: 'ses_1', toAgentId: 'codex' })).status, 200)
+      assert.equal((await request(server.url, 'POST', '/api/broadcast', { text: 'hi', agentIds: ['codex'], cwd: '/project' }, 'claude')).status, 200)
+      assert.deepEqual(calls, [
+        { name: 'relay', args: [{ openedBy: 'owner' }] },
+        { name: 'broadcast', args: [{ openedBy: 'claude' }] },
+      ])
+    } finally {
+      await server.close()
+    }
+  })
+})
+
+describe('Host allow-list and /api/-only CORS', () => {
+  const secretToken = 'tok_secret_boot_fixture'
+
+  const createWebFixture = (): { dir: string; cleanup: () => void } => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'trident-http-host-cors-')))
+    writeFileSync(join(dir, 'index.html'), '<!doctype html><html><head><!--TRIDENT_BOOT--></head><body>studio</body></html>\n')
+    writeFileSync(join(dir, 'app.js'), 'export const ready = true\n')
+    return { dir, cleanup: () => rmSync(dir, { recursive: true, force: true }) }
+  }
+
+  const createGuardedSetup = (webDist: string, pingCalls: { count: number }) => {
+    const core = {
+      tasks: createTasks([]),
+      logger: createLogger([]),
+      bus: {
+        size: 0,
+        subscribe: () => () => {},
+      },
+      hub: {
+        descriptors: [],
+        health: async () => [],
+        models: () => null,
+        efforts: () => null,
+        sessions: () => [],
+      },
+    } as unknown as TridentCore
+    const handler = createHttpHandler({
+      core,
+      token: secretToken,
+      webDist,
+      version: 'test-version',
+      cwdDefault: '/project',
+      authority: {
+        caller: async () => {
+          pingCalls.count += 1
+          return { kind: 'owner' }
+        },
+        requireDirect: async () => {},
+        requireManage: async () => {},
+        requireOwner: () => {},
+      },
+    })
+    return { core, handler }
+  }
+
+  const corsHeaderNames = (headers: Record<string, unknown>): string[] => (
+    Object.keys(headers).filter((name) => name.toLowerCase().startsWith('access-control-'))
+  )
+
+  it('enforces Host on HTTP and WS and restricts CORS to /api/ over real sockets', async (context) => {
+    const web = createWebFixture()
+    const pingCalls = { count: 0 }
+    const { core, handler } = createGuardedSetup(web.dir, pingCalls)
+    const server = createServer(handler)
+    const closeWs = attachWebSocket({
+      core,
+      token: secretToken,
+      server,
+      version: 'test-version',
+      cwdDefault: '/project',
+    })
+    try {
+      await new Promise<void>((resolve, reject) => {
+        server.once('error', reject)
+        server.listen(0, '127.0.0.1', () => {
+          server.removeListener('error', reject)
+          resolve()
+        })
+      })
+    } catch (error) {
+      await closeWs()
+      web.cleanup()
+      if (!listenDenied(error)) throw error
+      context.skip('sandbox does not permit listening on 127.0.0.1')
+      return
+    }
+
+    const port = (server.address() as AddressInfo).port
+    const rawHttp = (
+      method: string,
+      path: string,
+      headers: Record<string, string>,
+    ): Promise<Reply> => new Promise((resolve, reject) => {
+      const req = httpRequest({
+        hostname: '127.0.0.1',
+        port,
+        method,
+        path,
+        headers,
+        timeout: 5_000,
+      }, (res) => {
+        const chunks: Buffer[] = []
+        res.on('data', (chunk: Buffer | string) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)))
+        res.once('end', () => resolve({
+          status: res.statusCode ?? 0,
+          headers: res.headers,
+          body: Buffer.concat(chunks).toString('utf8'),
+        }))
+      })
+      req.once('timeout', () => req.destroy(new Error('HTTP test request timed out')))
+      req.once('error', reject)
+      req.end()
+    })
+
+    const rawUpgrade = (
+      path: string,
+      hostHeader: string,
+    ): Promise<{ upgraded: boolean; status: number }> => new Promise((resolve, reject) => {
+      const req = httpRequest({
+        hostname: '127.0.0.1',
+        port,
+        method: 'GET',
+        path,
+        headers: {
+          Host: hostHeader,
+          Connection: 'Upgrade',
+          Upgrade: 'websocket',
+          'Sec-WebSocket-Version': '13',
+          'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==',
+        },
+        timeout: 5_000,
+      })
+      req.once('upgrade', (res, socket) => {
+        socket.destroy()
+        resolve({ upgraded: true, status: res.statusCode ?? 101 })
+      })
+      req.once('response', (res) => {
+        res.resume()
+        res.once('end', () => resolve({ upgraded: false, status: res.statusCode ?? 0 }))
+      })
+      req.once('timeout', () => req.destroy(new Error('WS upgrade test timed out')))
+      req.once('error', reject)
+      req.end()
+    })
+
+    try {
+      const home = await rawHttp('GET', '/', {
+        Host: `127.0.0.1:${port}`,
+        Origin: 'http://localhost:3000',
+      })
+      assert.equal(home.status, 200)
+      assert.equal(home.body.includes(secretToken), true)
+      assert.equal(home.headers['access-control-allow-origin'], undefined)
+      assert.deepEqual(corsHeaderNames(home.headers), [])
+
+      for (const staticPath of ['/app.js', '/spa/fallback']) {
+        const asset = await rawHttp('GET', staticPath, {
+          Host: `127.0.0.1:${port}`,
+          Origin: 'http://localhost:3000',
+        })
+        assert.equal(asset.status, 200)
+        assert.deepEqual(corsHeaderNames(asset.headers), [])
+      }
+
+      const ping = await rawHttp('GET', '/api/ping', {
+        Host: `127.0.0.1:${port}`,
+        Origin: 'http://localhost:3000',
+        Authorization: `Bearer ${secretToken}`,
+      })
+      assert.equal(ping.status, 200)
+      assert.equal(ping.headers['access-control-allow-origin'], 'http://localhost:3000')
+
+      for (const nonApiPath of ['/', '/app.js', '/spa/fallback']) {
+        const preflight = await rawHttp('OPTIONS', nonApiPath, {
+          Host: `127.0.0.1:${port}`,
+          Origin: 'http://localhost:3000',
+        })
+        assert.deepEqual(corsHeaderNames(preflight.headers), [])
+        assert.equal(preflight.headers.vary, undefined)
+      }
+
+      const apiPreflight = await rawHttp('OPTIONS', '/api/ping', {
+        Host: `127.0.0.1:${port}`,
+        Origin: 'http://localhost:3000',
+      })
+      assert.equal(apiPreflight.status, 204)
+      assert.equal(apiPreflight.headers['access-control-allow-origin'], 'http://localhost:3000')
+
+      const callsBeforeEvil = pingCalls.count
+      const wrongPort = port === 65535 ? 1 : port + 1
+      for (const badHost of [`evil.example:${port}`, `127.0.0.1:${wrongPort}`, `0.0.0.0:${port}`, `[::]:${port}`, 'localhost']) {
+        for (const [method, path] of [['GET', '/'], ['OPTIONS', '/api/ping'], ['GET', '/api/ping']] as const) {
+          const rejected = await rawHttp(method, path, {
+            Host: badHost,
+            Origin: 'http://localhost:3000',
+            Authorization: `Bearer ${secretToken}`,
+          })
+          assert.equal(rejected.status, 421)
+          assert.deepEqual(JSON.parse(rejected.body), {
+            error: { code: 'bad_request', message: 'host not allowed' },
+          })
+          assert.equal(rejected.body.includes(secretToken), false)
+          assert.deepEqual(corsHeaderNames(rejected.headers), [])
+        }
+      }
+      assert.equal(pingCalls.count, callsBeforeEvil)
+
+      for (const allowedHost of [`localhost:${port}`, `LOCALHOST:${port}`, `127.0.0.1:${port}`, `[::1]:${port}`]) {
+        assert.equal((await rawHttp('GET', '/', { Host: allowedHost })).status, 200)
+        assert.equal((await rawHttp('GET', '/api/ping', {
+          Host: allowedHost,
+          Authorization: `Bearer ${secretToken}`,
+        })).status, 200)
+      }
+
+      for (const badHost of [`evil.example:${port}`, `127.0.0.1:${wrongPort}`, `0.0.0.0:${port}`, 'localhost']) {
+        const wsRejected = await rawUpgrade(`/ws?token=${secretToken}`, badHost)
+        assert.deepEqual(wsRejected, { upgraded: false, status: 421 })
+      }
+      for (const allowedHost of [`127.0.0.1:${port}`, `localhost:${port}`, `LOCALHOST:${port}`, `[::1]:${port}`]) {
+        const wsAccepted = await rawUpgrade(`/ws?token=${secretToken}`, allowedHost)
+        assert.deepEqual(wsAccepted, { upgraded: true, status: 101 })
+      }
+    } finally {
+      await closeWs()
+      await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()))
+      web.cleanup()
+    }
+  })
+
+  it('accepts any loopback IP literal and a portless Host only on port 80', () => {
+    const at = (host: string | undefined, localPort: number): boolean =>
+      isAllowedHost({ headers: host === undefined ? {} : { host }, socket: { localPort } } as unknown as IncomingMessage)
+    assert.equal(at('127.0.0.2:4317', 4317), true)
+    assert.equal(at('localhost', 80), true)
+    assert.equal(at('127.0.0.1', 80), true)
+    assert.equal(at('localhost:80', 80), true)
+    assert.equal(at('localhost', 4317), false)
+    assert.equal(at('localhost:80', 4317), false)
+    assert.equal(at('evil.example', 80), false)
+    assert.equal(at('127.0.0.1.evil.example:4317', 4317), false)
+    assert.equal(at(undefined, 4317), false)
+  })
+
+  it('rejects missing or mismatched Host and withholds non-/api/ CORS without a listener', async () => {
+    const web = createWebFixture()
+    const pingCalls = { count: 0 }
+    const { core, handler } = createGuardedSetup(web.dir, pingCalls)
+    const server = createServer(handler)
+    const closeWs = attachWebSocket({
+      core,
+      token: secretToken,
+      server,
+      version: 'test-version',
+      cwdDefault: '/project',
+    })
+    const invoke = async (
+      method: string,
+      path: string,
+      headers: Record<string, string>,
+      headersDistinct?: Record<string, string[]>,
+    ): Promise<Reply> => {
+      const req = Readable.from([]) as unknown as IncomingMessage
+      req.method = method
+      req.url = path
+      req.headers = headers
+      Object.assign(req, {
+        socket: { localPort: 4317 },
+        ...(headersDistinct === undefined ? {} : { headersDistinct }),
+      })
+      let body = ''
+      const responseHeaders: Reply['headers'] = {}
+      const res = Object.assign(new EventEmitter(), {
+        statusCode: 0,
+        setHeader(name: string, value: string | number) { responseHeaders[name.toLowerCase()] = String(value) },
+        end(value?: string | Buffer) {
+          body = value === undefined ? '' : Buffer.isBuffer(value) ? value.toString('utf8') : value
+        },
+      }) as unknown as ServerResponse
+      await handler(req, res)
+      return { status: res.statusCode, headers: responseHeaders, body }
+    }
+
+    try {
+      const home = await invoke('GET', '/', {
+        host: '127.0.0.1:4317',
+        origin: 'http://localhost:3000',
+      })
+      assert.equal(home.status, 200)
+      assert.equal(home.body.includes(secretToken), true)
+      assert.deepEqual(corsHeaderNames(home.headers), [])
+
+      const preflight = await invoke('OPTIONS', '/', {
+        host: '127.0.0.1:4317',
+        origin: 'http://localhost:3000',
+      })
+      assert.deepEqual(corsHeaderNames(preflight.headers), [])
+
+      const ping = await invoke('GET', '/api/ping', {
+        host: '127.0.0.1:4317',
+        origin: 'http://localhost:3000',
+        authorization: `Bearer ${secretToken}`,
+      })
+      assert.equal(ping.status, 200)
+      assert.equal(ping.headers['access-control-allow-origin'], 'http://localhost:3000')
+
+      for (const allowedHost of ['localhost:4317', 'LOCALHOST:4317', '127.0.0.1:4317', '[::1]:4317']) {
+        assert.equal((await invoke('GET', '/', { host: allowedHost })).status, 200)
+      }
+
+      const beforeBad = pingCalls.count
+      for (const badHeaders of [
+        {},
+        { host: 'evil.example:4317', origin: 'http://localhost:3000' },
+        { host: '127.0.0.1:9999' },
+        { host: '0.0.0.0:4317' },
+        { host: '[::]:4317' },
+        { host: 'localhost' },
+      ] as Record<string, string>[]) {
+        const rejected = await invoke('GET', '/', { ...badHeaders, authorization: `Bearer ${secretToken}` })
+        assert.equal(rejected.status, 421)
+        assert.deepEqual(JSON.parse(rejected.body), {
+          error: { code: 'bad_request', message: 'host not allowed' },
+        })
+        assert.equal(rejected.body.includes(secretToken), false)
+        assert.deepEqual(corsHeaderNames(rejected.headers), [])
+      }
+      const duplicateHost = await invoke(
+        'GET',
+        '/',
+        { host: '127.0.0.1:4317' },
+        { host: ['127.0.0.1:4317', 'evil.example:4317'] },
+      )
+      assert.equal(duplicateHost.status, 421)
+      assert.equal(pingCalls.count, beforeBad)
+
+      for (const wsHeaders of [{}, { host: 'evil.example:4317' }, { host: '127.0.0.1:9999' }] as Record<string, string>[]) {
+        const req = Object.assign(Readable.from([]), {
+          url: `/ws?token=${secretToken}`,
+          headers: wsHeaders,
+          socket: { localPort: 4317 },
+        }) as unknown as IncomingMessage
+        const socket = new PassThrough()
+        const chunks: Buffer[] = []
+        socket.on('data', (chunk: Buffer) => chunks.push(chunk))
+        server.emit('upgrade', req, socket, Buffer.alloc(0))
+        assert.equal(socket.destroyed, true)
+        assert.match(Buffer.concat(chunks).toString('utf8'), /^HTTP\/1\.1 421 Misdirected Request\r\n/)
+      }
+    } finally {
+      await closeWs()
+      web.cleanup()
+    }
+  })
 })

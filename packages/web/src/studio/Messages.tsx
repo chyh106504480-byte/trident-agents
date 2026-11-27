@@ -1,14 +1,22 @@
-import { useRef, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 import { m } from 'motion/react'
 import type { ContentBlock } from '@trident/protocol'
 import { Markdown } from '../components/Markdown.js'
-import { mergeTextBlocks } from '../content-segments.js'
+import { mergeTextBlocks, type ContentSegment } from '../content-segments.js'
 import { isSafeLinkUrl } from '../markdown.js'
+import { imageDataUri } from '../prompt-images.js'
 import { Avatar, type StudioAgent } from './Avatar.js'
 import { jsonText, toolIcon, toolLabel, toolState, type StepsSummary, type ToolView } from './conversation-data.js'
 import { agentProfiles } from './studio-data.js'
 
 type ItemRef = (element: HTMLElement | null) => void
+
+/** One previewable image inside a lightbox modal. */
+export type PreviewImage = {
+  src: string
+  label: string
+}
 
 /**
  * Entrance for a message that just arrived (fade + rise, lightly staggered). `fresh` is its
@@ -22,11 +30,166 @@ const useRise = (fresh: number | null | undefined) =>
     transition: { duration: 0.35, ease: [0.2, 0.8, 0.2, 1] as [number, number, number, number], delay: Math.min(fresh ?? 0, 4) * 0.06 },
   }).current
 
-/** Message content blocks: Markdown for the employee, plain text for the boss, safe links only. */
+/** Full-screen modal image viewer; closes on Escape, backdrop click or the explicit close button. */
+export function ImageLightbox({
+  images,
+  index,
+  onIndexChange,
+  onClose,
+}: {
+  images: readonly PreviewImage[]
+  index: number
+  onIndexChange: (next: number) => void
+  onClose: () => void
+}) {
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        onClose()
+      } else if (images.length > 1 && event.key === 'ArrowLeft') {
+        event.preventDefault()
+        onIndexChange((index - 1 + images.length) % images.length)
+      } else if (images.length > 1 && event.key === 'ArrowRight') {
+        event.preventDefault()
+        onIndexChange((index + 1) % images.length)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [images.length, index, onClose, onIndexChange])
+
+  if (typeof document === 'undefined' || images.length === 0) return null
+  const safeIndex = Math.max(0, Math.min(index, images.length - 1))
+  const current = images[safeIndex]
+  const host = document.querySelector('.studio') ?? document.body
+
+  return createPortal(
+    <div
+      className="cv-lightbox"
+      role="dialog"
+      aria-modal="true"
+      aria-label="图片大图预览"
+      onClick={onClose}
+    >
+      <div className="cv-lightbox-bar" onClick={(e) => e.stopPropagation()}>
+        <span className="cv-lightbox-label" title={current.label}>
+          {images.length > 1 ? `${safeIndex + 1} / ${images.length} · ${current.label}` : current.label}
+        </span>
+        <button
+          type="button"
+          className="cv-lightbox-close"
+          aria-label="关闭大图"
+          title="关闭（Esc）"
+          onClick={onClose}
+        >
+          关闭 ✕
+        </button>
+      </div>
+      <div className="cv-lightbox-stage" onClick={onClose}>
+        {images.length > 1 ? (
+          <button
+            type="button"
+            className="cv-lightbox-nav prev"
+            aria-label="上一张图片"
+            title="上一张（←）"
+            onClick={(e) => {
+              e.stopPropagation()
+              onIndexChange((safeIndex - 1 + images.length) % images.length)
+            }}
+          >
+            ‹
+          </button>
+        ) : null}
+        <img
+          className="cv-lightbox-img"
+          src={current.src}
+          alt={current.label}
+          onClick={(e) => e.stopPropagation()}
+        />
+        {images.length > 1 ? (
+          <button
+            type="button"
+            className="cv-lightbox-nav next"
+            aria-label="下一张图片"
+            title="下一张（→）"
+            onClick={(e) => {
+              e.stopPropagation()
+              onIndexChange((safeIndex + 1) % images.length)
+            }}
+          >
+            ›
+          </button>
+        ) : null}
+      </div>
+    </div>,
+    host,
+  )
+}
+
+type RenderPiece =
+  | { kind: 'segment'; segment: Exclude<ContentSegment, { type: 'image' }> | { type: 'fallback-image'; mimeType: string } }
+  | { kind: 'images'; items: { src: string; label: string; previewIndex: number }[] }
+
+const buildRenderPieces = (
+  content: ContentBlock[],
+): { pieces: RenderPiece[]; previews: PreviewImage[] } => {
+  const segments = mergeTextBlocks(content)
+  const pieces: RenderPiece[] = []
+  const previews: PreviewImage[] = []
+
+  for (const segment of segments) {
+    if (segment.type === 'image') {
+      const src = imageDataUri(segment)
+      if (!src) {
+        pieces.push({ kind: 'segment', segment: { type: 'fallback-image', mimeType: segment.mimeType } })
+        continue
+      }
+      const previewIndex = previews.length
+      const label = `图片 ${previewIndex + 1}`
+      previews.push({ src, label })
+      const previous = pieces.at(-1)
+      if (previous?.kind === 'images') {
+        previous.items.push({ src, label, previewIndex })
+      } else {
+        pieces.push({ kind: 'images', items: [{ src, label, previewIndex }] })
+      }
+      continue
+    }
+    pieces.push({ kind: 'segment', segment })
+  }
+
+  return { pieces, previews }
+}
+
+/** Message content blocks: Markdown for the employee, plain text for the boss, clickable image thumbnails and safe links. */
 export function MessageContent({ content, markdown }: { content: ContentBlock[]; markdown: boolean }) {
+  const [previewAt, setPreviewAt] = useState<number | null>(null)
+  const { pieces, previews } = useMemo(() => buildRenderPieces(content), [content])
+
   return (
     <>
-      {mergeTextBlocks(content).map((segment, index) => {
+      {pieces.map((piece, index) => {
+        if (piece.kind === 'images') {
+          return (
+            <div key={index} className="cv-msg-images">
+              {piece.items.map((item) => (
+                <button
+                  key={item.previewIndex}
+                  type="button"
+                  className="cv-msg-img"
+                  aria-label={`查看${item.label}大图`}
+                  title="点击查看大图"
+                  onClick={() => setPreviewAt(item.previewIndex)}
+                >
+                  <img src={item.src} alt={item.label} loading="lazy" />
+                </button>
+              ))}
+            </div>
+          )
+        }
+        const { segment } = piece
         if (segment.type === 'text') {
           return markdown ? <Markdown key={index} text={segment.text} /> : <span key={index}>{segment.text}</span>
         }
@@ -42,6 +205,14 @@ export function MessageContent({ content, markdown }: { content: ContentBlock[];
         }
         return <span key={index}>{`[图片 ${segment.mimeType}]`}</span>
       })}
+      {previewAt !== null ? (
+        <ImageLightbox
+          images={previews}
+          index={previewAt}
+          onIndexChange={setPreviewAt}
+          onClose={() => setPreviewAt(null)}
+        />
+      ) : null}
     </>
   )
 }
@@ -49,9 +220,10 @@ export function MessageContent({ content, markdown }: { content: ContentBlock[];
 /** The boss's message: soft bubble on the right. */
 export function UserMessage({ content, className, itemRef, fresh }: { content: ContentBlock[]; className: string; itemRef: ItemRef; fresh?: number | null }) {
   const rise = useRise(fresh)
+  const imageOnly = content.length > 0 && content.every((block) => block.type === 'image')
   return (
     <m.div ref={itemRef} className={`cv-msg me ${className}`} {...rise}>
-      <div className="cv-bub">
+      <div className={imageOnly ? 'cv-bub img-only' : 'cv-bub'}>
         <MessageContent content={content} markdown={false} />
       </div>
     </m.div>

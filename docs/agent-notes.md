@@ -256,7 +256,9 @@ working. It has no ACP surface and Trident uses one process per turn.
   ids and labels, read outside the sandbox with a 30-second timeout.
 - The minimal subscription login is the single `antigravity-oauth-token` file at the
   path in §5 (Trident's own `~/.trident/agy-login` home first, because agy 1.5.11+ keeps
-  the everyday login in the keychain). Each turn copies it atomically, mode 0600, only
+  the everyday login in the keychain). Every agy process Trident starts (`agy models`,
+  `/usage`, turns) gets `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`, so refreshes write the file
+  back and never try the keychain; the hub's own environment is not changed. Each turn copies it atomically, mode 0600, only
   when missing, older than the source, or taken from a different source; source symlinks
   are refused. Tokens refreshed by agy remain
   usable on the next turn. No API key or ADC is forwarded.
@@ -276,7 +278,7 @@ Health remedies (§5):
 
 - Install: `安装 Antigravity CLI（agy），确认 ~/.local/bin/agy 在 PATH 上`
 - Login: `ANTIGRAVITY_LOGIN_REMEDY` — agy 1.5.11+ keeps its login in the keychain, so log in
-  once for Trident with `mkdir -p -m 700 ~/.trident/agy-login && HOME=~/.trident/agy-login agy`
+  once for Trident with `mkdir -p -m 700 ~/.trident/agy-login && AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true HOME=~/.trident/agy-login agy`
 
 Health checks use credential metadata only. A missing/empty token reports
 `authenticated: false`; `Eligibility check failed` does not indicate quota exhaustion.

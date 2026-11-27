@@ -6,6 +6,7 @@ import childProcess from 'node:child_process'
 import { syncBuiltinESMExports } from 'node:module'
 import { DatabaseSync } from 'node:sqlite'
 import { TridentError } from '@trident/protocol'
+import { setTimeout as delay } from 'node:timers/promises'
 import { test } from 'node:test'
 
 const moduleName = import.meta.url.endsWith('.ts') ? './desktop-messaging.ts' : './desktop-messaging.js'
@@ -43,6 +44,152 @@ test('desktop messages route between selected native conversations, with durable
     store?.close()
     rmSync(root, { recursive: true, force: true })
   }
+})
+
+test('only accepted mail read by its Claude recipient settles after a later Stop and cleans up', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'trident-read-turn-'))
+  const { createDesktopStore, createDesktopMessenger } = await load()
+  let store = createDesktopStore(root)
+  const cleaned: string[] = []
+  let stopMs = 0
+  const transport = {
+    probe: async () => ({ state: 'idle' }),
+    deliver: async () => ({ state: 'accepted', receipt: { transport: 'test', nativeMessageId: 'original' } }),
+    acknowledge: async (_endpoint: unknown, message: { id: string }) => { cleaned.push(message.id) },
+    turnEndedSince: async (_endpoint: unknown, readAt: number) => stopMs > readAt,
+  }
+  let messenger = createDesktopMessenger({ store, transport, retryMs: 60_000 })
+  t.after(async () => { await messenger.dispose(); rmSync(root, { recursive: true, force: true }) })
+  const a = store.enroll(endpoint('reader-a')).endpoint.id
+  const b = store.enroll(endpoint('reader-b', 'claude')).endpoint.id
+  const roomId = store.createRoom({ name: 'read receipt', members: [a, b] }).id
+  const send = (from: string, to: string, requestId: string) => messenger.send(from, { roomId, to, requestId, body: requestId })
+  const mail = send(a, b, 'first'), second = send(a, b, 'second'), reverse = send(b, a, 'reverse')
+  assert.equal(messenger.readInbox(b).messages[0].readAt, undefined)
+  await messenger.flush()
+  await messenger.flush()
+  assert.equal(store.inboxBatch(b).messages[0].readAt, undefined)
+  assert.equal(messenger.readInbox(a).messages[0].readAt, undefined)
+  const batch = messenger.readInbox(b, 900 * 1024)
+  assert.equal(batch.more, true)
+  assert.equal(batch.messages[0].readAt, undefined)
+  batch.onFinish()
+  const readAt = store.message(mail.id).readAt
+  assert.equal(typeof readAt, 'number')
+  assert.equal(store.message(second.id).readAt, undefined)
+  assert.equal(messenger.readInbox(b, 900 * 1024).messages[0].id, second.id)
+  batch.onFinish()
+  assert.equal(store.message(mail.id).readAt, readAt)
+  for (stopMs of [readAt - 1, readAt]) {
+    await messenger.flush()
+    assert.equal(store.message(mail.id).state, 'accepted')
+  }
+  await messenger.dispose()
+  store = createDesktopStore(root)
+  messenger = createDesktopMessenger({ store, transport, retryMs: 5 })
+  stopMs = readAt + 1
+  const deadline = Date.now() + 2000
+  while (!cleaned.length && Date.now() < deadline) await delay(5)
+  assert.deepEqual(cleaned, [mail.id])
+  assert.deepEqual(store.message(mail.id).receipt, { transport: 'test', nativeMessageId: 'original', handledBy: 'turn-end-after-read' })
+  assert.equal(store.message(mail.id).state, 'handled')
+  assert.equal(store.message(second.id).state, 'accepted')
+  assert.equal(store.message(reverse.id).state, 'accepted')
+  assert.deepEqual(store.pendingNativeAckIds(), [])
+  await messenger.ack(b, [second.id])
+  assert.equal(store.message(second.id).state, 'handled')
+  assert.deepEqual(cleaned, [mail.id, second.id])
+})
+
+test('Claude reads two disjoint pages and the first poll after Stop and SessionEnd settles both', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'trident-read-pages-'))
+  const { createDesktopStore, createDesktopMessenger } = await load()
+  const { createNativeDesktopTransport, desktopEndpointDirectory } = await import('./desktop-native.js')
+  const store = createDesktopStore(root)
+  const native = createNativeDesktopTransport({ repoRoot: root, dataDir: root })
+  const messenger = createDesktopMessenger({ store, retryMs: 60_000, transport: {
+    ...native, acknowledge: async () => {},
+  } })
+  t.after(async () => { await messenger.dispose(); rmSync(root, { recursive: true, force: true }) })
+  const a = store.enroll(endpoint('sender')).endpoint
+  const b = store.enroll(endpoint('reader', 'claude')).endpoint
+  const roomId = store.createRoom({ name: 'pages', members: [a.id, b.id] }).id
+  const ids = []
+  for (let i = 0; i < 101; i++) {
+    const mail = store.send(a.id, { roomId, to: b.id, body: 'mail', requestId: String(i) })
+    store.claim(mail.id)
+    store.finish(mail.id, 'accepted', {})
+    ids.push(mail.id)
+  }
+  const first = messenger.readInbox(b.id)
+  assert.equal(first.more, true)
+  assert.deepEqual(first.messages.map((m: { id: string }) => m.id), ids.slice(0, 100))
+  first.onFinish()
+  const second = messenger.readInbox(b.id)
+  assert.equal(second.more, false)
+  assert.deepEqual(second.messages.map((m: { id: string }) => m.id), ids.slice(100))
+  second.onFinish()
+  assert.deepEqual(messenger.readInbox(b.id).messages, [])
+  assert.equal(store.inboxBatch(b.id).messages.length, 100)
+  const activity = join(desktopEndpointDirectory(root, b.id), 'activity.json')
+  const lastStopAt = (store.message(ids[100]).readAt + 2) / 1000
+  writeFileSync(activity, JSON.stringify({ nativeId: b.nativeId, event: 'Stop', updatedAt: lastStopAt, lastStopAt }))
+  writeFileSync(activity, JSON.stringify({ nativeId: b.nativeId, event: 'SessionEnd', updatedAt: lastStopAt + 1, lastStopAt }))
+  await messenger.flush()
+  assert.ok(ids.every(id => store.message(id).state === 'handled'))
+})
+
+test('read uncertain and queued mail cannot hide a later notice or settle on a pre-acceptance Stop', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'trident-mixed-inbox-'))
+  const { createDesktopStore, createDesktopMessenger } = await load()
+  const store = createDesktopStore(root)
+  let now = 1000, stop = 0
+  t.mock.method(Date, 'now', () => now)
+  const messenger = createDesktopMessenger({ store, retryMs: 60_000, transport: {
+    probe: async () => ({ state: 'busy' }), deliver: assert.fail,
+    turnEndedSince: async (_endpoint: unknown, since: number) => stop > since,
+  } })
+  t.after(async () => { await messenger.dispose(); rmSync(root, { recursive: true, force: true }) })
+  const a = store.enroll(endpoint('sender')).endpoint.id
+  const b = store.enroll(endpoint('claude-reader', 'claude')).endpoint.id
+  const roomId = store.createRoom({ name: 'mixed states', members: [a, b] }).id
+  const pending: string[] = []
+  for (let i = 0; i < 100; i++) {
+    const mail = store.send(a, { roomId, to: b, body: 'pending', requestId: String(i) })
+    if (i % 2 === 0) {
+      store.claim(mail.id)
+      store.finish(mail.id, 'uncertain', {})
+    }
+    pending.push(mail.id)
+  }
+  messenger.setDuty(root, b)
+  const notice = messenger.sendNotice({ project: root, requestId: 'decision', entries: [{ key: 'test', count: 1 }],
+    body: 'A decision is pending', sentAt: now, day: 0 })
+  assert.ok(store.claim(notice.id))
+  store.finish(notice.id, 'accepted', {})
+  const first = messenger.readInbox(b)
+  assert.equal(first.more, true)
+  assert.deepEqual(first.messages.map((mail: { id: string }) => mail.id), pending)
+  now = 2000
+  first.onFinish()
+  assert.ok(pending.every(id => store.message(id).readAt === now))
+  const second = messenger.readInbox(b)
+  assert.deepEqual(second.messages.map((mail: { id: string }) => mail.id), [notice.id])
+  second.onFinish()
+  assert.deepEqual(messenger.readInbox(b).messages, [])
+  stop = 2001
+  await messenger.flush()
+  assert.equal(store.message(notice.id).state, 'handled')
+  assert.ok(pending.every((id, i) => store.message(id).state === (i % 2 === 0 ? 'uncertain' : 'queued')))
+  now = 3000
+  assert.ok(store.claim(pending[1]))
+  store.finish(pending[1], 'accepted', {})
+  await messenger.flush()
+  assert.equal(store.message(pending[1]).state, 'accepted')
+  assert.equal(store.message(pending[1]).readAt, 2000)
+  stop = 3001
+  await messenger.flush()
+  assert.equal(store.message(pending[1]).state, 'handled')
 })
 
 test('desktop dispatch recovery never retries an uncertain send and rooms stop reply loops', async () => {

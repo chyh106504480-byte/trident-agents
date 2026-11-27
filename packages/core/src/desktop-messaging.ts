@@ -23,7 +23,7 @@ export type DesktopRoom = { id: string; name: string; members: string[]; maxHops
 /** Delivery and handling are separate facts; an accepted message is not yet handled. */
 export type DesktopMessage = {
   id: string; from: string; to: string; roomId: string; body: string; requestId: string
-  replyTo: string | null; hops: number; createdAt: number; updatedAt: number
+  replyTo: string | null; hops: number; createdAt: number; updatedAt: number; readAt?: number
   state: 'queued' | 'dispatching' | 'accepted' | 'handled' | 'uncertain' | 'failed'
   receipt: unknown
 }
@@ -48,6 +48,7 @@ export type DesktopTransport = {
   probe(endpoint: DesktopEndpoint, signal?: AbortSignal): Promise<DesktopReadiness>
   deliver(endpoint: DesktopEndpoint, message: DesktopMessage, signal?: AbortSignal): Promise<{ state: 'accepted' | 'uncertain' | 'failed'; receipt: unknown }>
   acknowledge?(endpoint: DesktopEndpoint, message: DesktopMessage, signal?: AbortSignal): Promise<void>
+  turnEndedSince?(endpoint: DesktopEndpoint, sinceMs: number, signal?: AbortSignal): Promise<boolean>
   recover?(endpoint: DesktopEndpoint, message: DesktopMessage, signal?: AbortSignal): Promise<void>
 }
 
@@ -214,17 +215,18 @@ export function createDesktopStore(dataDir: string, onDutyChange?: () => void) {
       (m.from_id IS NULL AND EXISTS (SELECT 1 FROM desktop_duty_notices n JOIN desktop_duty d ON d.project=n.project
         WHERE n.message_id=m.id AND d.endpoint_id=m.to_id)))`
   /** Counts the transport envelope and encoded records before exposing the next unhandled prefix. */
-  const inboxBatch = (id: string, emptyBytes = 2, recordBytes: (record: string) => number = Buffer.byteLength) => {
+  const inboxBatch = (id: string, emptyBytes = 2, recordBytes: (record: string) => number = Buffer.byteLength,
+    hideRead = false) => {
     endpoint(id)
     const messages: DesktopMessage[] = []
     let bytes = emptyBytes
-    const rows = db.prepare("SELECT record FROM desktop_messages WHERE to_id=? AND state != 'handled' ORDER BY rowid LIMIT 101")
+    const unread = hideRead ? " AND json_extract(record,'$.readAt') IS NULL" : ''
+    const rows = db.prepare(`SELECT record FROM desktop_messages WHERE to_id=? AND state != 'handled'${unread} ORDER BY rowid LIMIT 101`)
     for (const row of rows.iterate(id)) {
       if (messages.length === 100) return { messages, more: true }
-      const record = String(row.record)
-      bytes += recordBytes(record) + (messages.length ? 1 : 0)
+      bytes += recordBytes(String(row.record)) + (messages.length ? 1 : 0)
       if (messages.length && bytes > 900 * 1024) return { messages, more: true }
-      messages.push(JSON.parse(record) as DesktopMessage)
+      messages.push(parse<DesktopMessage>(row))
     }
     return { messages, more: false }
   }
@@ -376,6 +378,28 @@ export function createDesktopStore(dataDir: string, onDutyChange?: () => void) {
       })
     },
     inboxBatch,
+    markInboxRead(id: string, ids: string[], readAt: number): void {
+      if (endpoint(id).surface !== 'claude') return
+      tx(() => {
+        const update = db.prepare(`UPDATE desktop_messages SET record=json_set(record,'$.readAt',CAST(? AS INTEGER))
+          WHERE id=? AND to_id=? AND state != 'handled' AND json_extract(record,'$.readAt') IS NULL`)
+        for (const mid of ids) update.run(readAt, mid, id)
+      })
+    },
+    awaitingTurnEnd(): DesktopMessage[] {
+      return db.prepare(`SELECT m.record FROM desktop_messages m JOIN desktop_endpoints t ON t.id=m.to_id
+        WHERE m.state='accepted' AND t.surface='claude' AND json_type(m.record,'$.readAt')='integer'`)
+        .all().map(row => parse<DesktopMessage>(row))
+    },
+    handleAfterTurn(id: string): boolean {
+      return tx(() => {
+        const value = message(id)
+        if (value.state !== 'accepted' || value.readAt === undefined) return false
+        const receipt = { ...value.receipt as object, handledBy: 'turn-end-after-read' }
+        saveMessage({ ...value, receipt, updatedAt: Date.now(), state: 'handled' }, true)
+        return true
+      })
+    },
     inbox(id: string): DesktopMessage[] { return inboxBatch(id).messages },
     ack(id: string, ids: string[]): void {
       if (!Array.isArray(ids) || ids.length < 1 || ids.length > 100) fail('bad_request', 'Expected 1–100 message ids')
@@ -526,7 +550,8 @@ export function createDesktopMessenger(opts: { store: DesktopStore; transport: D
   // Snapshot once per startup; exhausted cleanups remain durable for the next owner.
   const startupCleanup = acknowledgeBatch(store.pendingNativeAckIds()).catch(() => {})
   const schedule = (): void => {
-    if (stopped || timer !== undefined || store.queued().length === 0) return
+    if (stopped || timer !== undefined) return
+    if (!store.queued().length && !(transport.turnEndedSince && store.awaitingTurnEnd().length)) return
     timer = setTimeout(() => { timer = undefined; void flush() }, opts.retryMs ?? 5000)
     timer.unref()
   }
@@ -534,6 +559,17 @@ export function createDesktopMessenger(opts: { store: DesktopStore; transport: D
     if (running) return running
     if (stopped) return Promise.resolve()
     running = (async () => {
+      if (transport.turnEndedSince) {
+        for (const value of store.awaitingTurnEnd()) {
+          if (stopped) break
+          try {
+            // While accepted, updatedAt is the transition time even when the recipient read it in the queue.
+            const since = Math.max(value.readAt!, value.updatedAt)
+            const ended = await transport.turnEndedSince(store.endpoint(value.to), since, lifetime.signal)
+            if (ended && !stopped && store.handleAfterTurn(value.id)) await acknowledge(value.id)
+          } catch { /* A later poll can recheck activity. Failed cleanup retains its durable flag. */ }
+        }
+      }
       for (const value of store.queued()) {
         if (stopped) break
         const endpoint = store.endpoint(value.to)
@@ -566,9 +602,25 @@ export function createDesktopMessenger(opts: { store: DesktopStore; transport: D
     })().finally(() => { running = null; schedule() })
     return running
   }
+  schedule()
   return {
     store,
     enroll,
+    /** Snapshots a recipient page and its eligible IDs before the response is written. */
+    readInbox(id: string, emptyBytes?: number, recordBytes?: (record: string) => number) {
+      const claude = store.endpoint(id).surface === 'claude'
+      const batch = store.inboxBatch(id, emptyBytes, recordBytes, claude)
+      const ids = claude ? batch.messages.map(m => m.id) : []
+      const onFinish = ids.length ? () => {
+        const readAt = Date.now()
+        if (stopped) return
+        try {
+          store.markInboxRead(id, ids, readAt)
+          schedule()
+        } catch { logger.warn('Could not record completed Claude inbox read', { endpointId: id }) }
+      } : undefined
+      return { ...batch, onFinish }
+    },
     flush,
     /** Changing duty can make previously paused queued notices deliverable again. */
     setDuty(project: string, endpointId: string): void {

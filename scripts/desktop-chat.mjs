@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { TridentError } from '@trident/protocol'
 
@@ -36,7 +36,7 @@ export const privateJson = (file, value, { suffix = randomBytes(6).toString('hex
 }
 
 /** Uses standard MCP through an explicitly approved shell invocation when a host has no network access. */
-export async function invokeDesktopMcp(binding, { method, path, body }) {
+export async function invokeDesktopMcp(binding, { method, path, body }, onMore) {
   const name = method === 'GET' ? ({ '/endpoints': 'members', '/rooms': 'rooms', '/inbox': 'inbox', '/status': 'status' }[path]
     ?? (path.startsWith('/messages/') ? 'status' : undefined)) : ({ '/send': 'send', '/ack': 'ack' }[path])
   if (!name) throw Error('MCP CLI only supports scoped communication operations')
@@ -47,7 +47,9 @@ export async function invokeDesktopMcp(binding, { method, path, body }) {
     const result = await client.callTool({ name: `trident_chat_${name}`,
       arguments: body ?? (path.startsWith('/messages/') ? { messageId: decodeURIComponent(path.slice('/messages/'.length)) } : {}) })
     if (result.isError) throw Error(result.content?.[0]?.text ?? 'MCP operation failed')
-    return JSON.parse(result.content[0].text)
+    const value = JSON.parse(result.content[0].text)
+    if (name === 'inbox' && result.content.length > 1) onMore?.()
+    return value
   } finally { await client.close() }
 }
 
@@ -93,42 +95,124 @@ function findPublishedBinding(dataDir, identity) {
   return match
 }
 
-/**
- * What the experimental Claude listener still needs on this machine: Python 3 and the dialogue-pairing
- * runtime (peer_wake.py and the Mailbox in peer_bridge.py), which Trident does not ship. Empty when ready.
- */
-export function claudeHookMissing({ legacyRoot, python, hookScript, exists = existsSync }) {
-  const missing = exists(python) ? [] : [`Python 3（${python}）`]
-  for (const file of ['runtime/peer_wake.py', 'runtime/peer_bridge.py']) {
-    if (!exists(join(legacyRoot, file))) missing.push(join(legacyRoot, file))
+/** Lists default Claude hook interpreters in installation preference order. */
+export const claudePythonCandidates = () => [join(homedir(), '.local/bin/python3'), '/opt/homebrew/bin/python3',
+  '/usr/local/bin/python3', '/Library/Developer/CommandLineTools/usr/bin/python3',
+  '/Applications/Xcode.app/Contents/Developer/usr/bin/python3']
+
+function safePythonPath(path) {
+  if (typeof path !== 'string' || !isAbsolute(path) || resolve(path) === '/usr/bin/python3') return false
+  try {
+    const resolved = realpathSync(path)
+    return !existsSync('/usr/bin/python3') || resolved !== realpathSync('/usr/bin/python3')
+  } catch { return false }
+}
+
+// A first launch can wait seconds in macOS's executable-check queue; a short cap misreports a good
+// interpreter as missing (seen when npm test saturates the machine).
+const PYTHON_TIMEOUT_MS = 30_000
+
+/** Selects an absolute Python 3.9+ interpreter, excluding the macOS installer shim. */
+export function findClaudePython(explicit = process.env.TRIDENT_PYTHON, candidates = claudePythonCandidates()) {
+  for (const path of explicit === undefined ? candidates : [explicit]) {
+    if (!safePythonPath(path)) continue
+    try {
+      execFileSync(path, ['-I', '-B', '-c', 'import sys; sys.exit(sys.version_info < (3, 9))'],
+        { timeout: PYTHON_TIMEOUT_MS, stdio: 'ignore' })
+      return path
+    } catch { /* A missing or unsuitable default candidate leaves the next one eligible. */ }
   }
-  if (hookScript !== undefined && !exists(hookScript)) missing.push(hookScript)
+  return null
+}
+
+const RUNTIME_CHECK = 'import sys; sys.path.insert(0, sys.argv[1]); '
+  + 'from desktop_claude_wake import EVENTS, Mailbox, listen, valid_scope, save_record'
+
+/** Lists missing hook prerequisites before prepare writes any configuration. */
+export function claudeHookMissing({ python, scripts }) {
+  const usablePath = safePythonPath(python)
+  const missing = usablePath ? [] : ['Python 3.9+（安装后重试，或用 --python 指定绝对路径）']
+  for (const name of ['desktop-claude-hook.py', 'desktop_claude_wake.py', 'desktop-chat.mjs']) {
+    if (!existsSync(join(scripts, name))) missing.push(join(scripts, name))
+  }
+  if (usablePath && existsSync(join(scripts, 'desktop_claude_wake.py'))) {
+    try {
+      execFileSync(python, ['-I', '-B', '-c', RUNTIME_CHECK, scripts], { timeout: PYTHON_TIMEOUT_MS, stdio: 'ignore' })
+    } catch { missing.push(`${python} 无法导入 desktop_claude_wake.py，请用 --python 指定可用的 Python 3.9+ 解释器`) }
+  }
   return missing
 }
 
-// What the hook itself uses from the runtime; checked by importing with the real interpreter.
-const RUNTIME_CHECK = 'import sys; sys.path.insert(0, sys.argv[1]); import peer_wake, peer_bridge; '
-  + 'assert hasattr(peer_bridge, "Mailbox") and all(hasattr(peer_bridge.Mailbox, name) for name in ("bind_session", "close")) '
-  + 'and all(hasattr(peer_wake, name) for name in ("EVENTS", "listen", "valid_scope"))'
+// Only literal shell words can come from prepare-claude. Leave compound commands untouched.
+function hookWords(command) {
+  if (typeof command !== 'string') return []
+  const words = []
+  let word = '', started = false, quoted = ''
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]
+    if (quoted && ch === quoted) { quoted = ''; continue }
+    if (!quoted && (ch === "'" || ch === '"')) { quoted = ch; started = true; continue }
+    if (!quoted && (ch === ' ' || ch === '\t')) {
+      if (started) words.push(word)
+      word = ''; started = false
+      continue
+    }
+    if (quoted !== "'" && ch === '\\') {
+      const next = command[++i]
+      if (next === undefined || next === '\n') return []
+      word += quoted === '"' && !['"', '\\', '$', '`'].includes(next) ? '\\' + next : next
+    } else {
+      if ((!quoted && /[\s;&|<>()*?$\x60#[\]{}~]/u.test(ch)) || (quoted === '"' && (ch === '$' || ch === '`'))) return []
+      word += ch
+    }
+    started = true
+  }
+  if (quoted) return []
+  if (started) words.push(word)
+  return words
+}
+
+function isSessionHook(command, binding) {
+  const words = hookWords(command)
+  if (!words.length || !isAbsolute(words[0]) || !/^python(\d+(\.\d+)*)?$/u.test(basename(words[0]))) return false
+  const index = words[1] === '-I' && words[2] === '-B' ? 3 : 1
+  const [script, stateFlag, state, idFlag, id, cwdFlag, cwd, ...tail] = words.slice(index)
+  return !!script && isAbsolute(script) && basename(script) === 'desktop-claude-hook.py'
+    && stateFlag === '--state' && state === binding.directory && idFlag === '--native-id' && id === binding.endpoint.nativeId
+    && cwdFlag === '--cwd' && cwd === binding.endpoint.cwd
+    && (!tail.length || (tail.length === 2 && tail[0] === '--legacy-root' && isAbsolute(tail[1])))
+}
+
+function recordedHookCommands(file) {
+  let fd
+  try {
+    fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  } catch (error) {
+    if (error.code === 'ENOENT') return new Set()
+    throw error
+  }
+  try {
+    const stat = fstatSync(fd)
+    if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o7777) !== 0o600) {
+      throw Error('Expected a private, user-owned Hook command record')
+    }
+    const commands = JSON.parse(readFileSync(fd, 'utf8'))
+    if (!Array.isArray(commands) || !commands.every(command => typeof command === 'string' && command.length)) {
+      throw Error('Invalid Hook command record')
+    }
+    return new Set(commands)
+  } finally { closeSync(fd) }
+}
 
 /** Installs only this native session's hook, preserving every unrelated setting and hook. */
-export function installClaudeHooks(binding, { initialize = true, legacyRoot = join(homedir(), 'Documents/Codex/dialogue-pairing'), python = join(homedir(), '.local/bin/python3'), maintenanceEndpointId, claudeUrl } = {}) {
+export function installClaudeHooks(binding, { initialize = true, python: requestedPython, maintenanceEndpointId, claudeUrl } = {}) {
   const endpoint = binding.endpoint
   if (endpoint.surface !== 'claude' || !endpoint.cwd || endpoint.hostId !== 'local') throw Error('Expected a local Claude endpoint with a workspace')
-  // Checked before any file is written, so a machine without the runtime keeps its settings untouched.
+  const scripts = join(binding.repoRoot, 'scripts')
+  const python = initialize ? findClaudePython(requestedPython) : requestedPython ?? claudePythonCandidates()[0]
   if (initialize) {
-    const missing = claudeHookMissing({ legacyRoot, python, hookScript: join(binding.repoRoot, 'scripts/desktop-claude-hook.py') })
-    if (!existsSync(join(binding.repoRoot, 'scripts/desktop-chat.mjs'))) missing.push(join(binding.repoRoot, 'scripts/desktop-chat.mjs'))
-    if (missing.length === 0) {
-      try {
-        execFileSync(python, ['-I', '-B', '-c', RUNTIME_CHECK, join(legacyRoot, 'runtime')], { timeout: 10_000, stdio: ['ignore', 'pipe', 'pipe'] })
-      } catch {
-        missing.push(`能在 ${python} 里导入、带 Mailbox（bind_session/close）与 EVENTS/listen/valid_scope 的 peer_bridge 与 peer_wake`)
-      }
-    }
-    if (missing.length > 0) {
-      throw Error(`Claude Code Desktop 原会话接续是实验功能，这台机器还缺：${missing.join('、')}。Trident 的其他功能不受影响；详见 docs/desktop-conversations.md。`)
-    }
+    const missing = claudeHookMissing({ python, scripts })
+    if (missing.length) throw Error(`Claude 原会话接续缺少：${missing.join('、')}。`)
   }
   const folder = join(endpoint.cwd, '.claude')
   if (existsSync(folder) && lstatSync(folder).isSymbolicLink()) throw Error('Claude settings directory cannot be a symlink')
@@ -138,12 +222,20 @@ export function installClaudeHooks(binding, { initialize = true, legacyRoot = jo
   const original = existsSync(settingsFile) ? JSON.parse(readFileSync(settingsFile, 'utf8')) : {}
   const backup = join(binding.directory, 'claude-settings.before.json')
   if (!existsSync(backup)) privateJson(backup, { existed: existsSync(settingsFile), settings: original })
-  const command = [python, join(binding.repoRoot, 'scripts/desktop-claude-hook.py'), '--state', binding.directory,
-    '--native-id', endpoint.nativeId, '--cwd', endpoint.cwd, '--legacy-root', legacyRoot].map(quote).join(' ')
+  const command = [python, '-I', '-B', join(scripts, 'desktop-claude-hook.py'), '--state', binding.directory,
+    '--native-id', endpoint.nativeId, '--cwd', endpoint.cwd].map(quote).join(' ')
+  const commandFile = join(binding.directory, 'claude-hook-command.json')
+  const recorded = recordedHookCommands(commandFile)
   const settings = structuredClone(original)
   settings.hooks ??= {}
   for (const event of ['SessionStart', 'UserPromptSubmit', 'Stop', 'ConfigChange', 'SessionEnd']) {
-    const entries = settings.hooks[event] ?? []
+    const entries = (settings.hooks[event] ?? []).flatMap(entry => {
+      if (!Array.isArray(entry.hooks)) return [entry]
+      const hooks = entry.hooks.filter(hook => !recorded.has(hook.command) && !isSessionHook(hook.command, binding))
+      if (hooks.length === entry.hooks.length) return [entry]
+      return hooks.length ? [{ ...entry, hooks }] : []
+    })
+    // A custom --python path can produce a valid command outside the old-hook migration pattern.
     if (!entries.some(entry => entry.hooks?.some(hook => hook.command === command))) {
       entries.push({ ...(event === 'ConfigChange' ? { matcher: 'local_settings' } : {}), hooks: [event === 'SessionEnd'
         ? { type: 'command', command, async: true, timeout: 10 }
@@ -152,11 +244,25 @@ export function installClaudeHooks(binding, { initialize = true, legacyRoot = jo
     settings.hooks[event] = entries
   }
   if (initialize) {
-    const code = `import sys,json; from pathlib import Path; sys.path.insert(0,sys.argv[1]); from peer_bridge import Mailbox; b=json.loads(sys.stdin.read()); root=Path(b['directory']); box=Mailbox(root,'claude'); box.bind_session(b['endpoint']['nativeId']); box.close(); c={'version':1,'enabled':True,'session_id':b['endpoint']['nativeId'],'claude_cwd':b['endpoint']['cwd'],'inbox_command':b['inboxCommand']}; (root/'.peer-mailbox/wake-control.json').write_text(json.dumps(c))`
-    const inboxCommand = [process.execPath, join(binding.repoRoot, 'scripts/desktop-chat.mjs'), '--binding', binding.file, 'inbox'].map(quote).join(' ')
-    execFileSync(python, ['-c', code, join(legacyRoot, 'runtime')], { input: JSON.stringify({ ...binding, inboxCommand }), timeout: 10_000, stdio: ['pipe', 'pipe', 'pipe'] })
+    const code = `import json, sys
+from contextlib import closing
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from desktop_claude_wake import Mailbox, save_record
+control = json.load(sys.stdin)
+with closing(Mailbox(Path(sys.argv[2]))) as box:
+    box.bind_session(control['session_id'])
+    save_record(box.directory / 'wake-control.json', control)`
+    const inboxCommand = [process.execPath, join(scripts, 'desktop-chat.mjs'), '--binding', binding.file, 'inbox'].map(quote).join(' ')
+    const control = { version: 1, enabled: true, session_id: endpoint.nativeId, claude_cwd: endpoint.cwd, inbox_command: inboxCommand }
+    execFileSync(python, ['-I', '-B', '-c', code, scripts, binding.directory],
+      { input: JSON.stringify(control), timeout: PYTHON_TIMEOUT_MS, stdio: ['pipe', 'pipe', 'pipe'] })
   }
+  // Keep both commands recoverable if prepare is interrupted between the two file replacements.
+  recorded.add(command)
+  privateJson(commandFile, [...recorded])
   privateJson(settingsFile, settings)
+  if (recorded.size > 1) privateJson(commandFile, [command])
   if (maintenanceEndpointId !== undefined || claudeUrl !== undefined) {
     if (typeof maintenanceEndpointId !== 'string' || !/^endpoint[_-][a-zA-Z0-9_-]+$/.test(maintenanceEndpointId)
       || typeof claudeUrl !== 'string' || !/^claude\.ai\/epitaxy\/local_[0-9a-f-]{36}$/.test(claudeUrl)) throw Error('Expected a pinned maintenance endpoint and existing Claude conversation URL')
@@ -183,7 +289,7 @@ export async function runDesktopChat(args) {
   const { flags, positional } = argumentsOf(args)
   const command = positional[0]
   if (!command || flags.help) {
-    console.log('Trident existing chats: attach, create, duty set <project> <endpointId>, duty clear <project>, room, members, rooms, inbox, send, ack, status, probe, flush, pause-endpoint, pause-room, prepare-claude.\nUse --binding <private JSON> for scoped communication; send uses --body-file <UTF-8 file> and --request-id <stable id>.\ncreate (owner only) opens a new visible Antigravity or Codex chat and enrolls it: create [--surface antigravity|codex] --title <title> --prompt-file <UTF-8 file> [--model <model>] [--project <new folder under ~/Documents/Trident 项目> | --cwd <existing directory, Codex only>]; Codex needs one of them.')
+    console.log('Trident existing chats: attach, create, duty set <project> <endpointId>, duty clear <project>, room, members, rooms, inbox, send, ack, status, probe, flush, pause-endpoint, pause-room, prepare-claude [--python <absolute path>].\nUse --binding <private JSON> for scoped communication; send uses --body-file <UTF-8 file> and --request-id <stable id>.\ncreate (owner only) opens a new visible Antigravity or Codex chat and enrolls it: create [--surface antigravity|codex] --title <title> --prompt-file <UTF-8 file> [--model <model>] [--project <new folder under ~/Documents/Trident 项目> | --cwd <existing directory, Codex only>]; Codex needs one of them.')
     return
   }
   let binding = null
@@ -197,11 +303,14 @@ export async function runDesktopChat(args) {
   const baseUrl = binding?.baseUrl ?? flags.url ?? process.env.TRIDENT_URL ?? 'http://127.0.0.1:4317'
   const url = new URL(baseUrl)
   if (url.protocol !== 'http:' || !['127.0.0.1', 'localhost'].includes(url.hostname)) throw Error('Only a local Trident messaging endpoint is supported')
+  const onMore = () => {
+    if (binding?.endpoint.surface === 'claude') console.error('还有更多消息。请再次运行 inbox，获取下一页。')
+  }
   let key
   const api = async (method, path, body) => {
     if (flags.mcp) {
       if (!binding) throw Error('MCP CLI mode requires an endpoint binding')
-      return invokeDesktopMcp(binding, { method, path, body })
+      return invokeDesktopMcp(binding, { method, path, body }, onMore)
     }
     key ??= binding?.key ?? readFileSync(join(dataDir, 'token'), 'utf8').trim()
     let response
@@ -215,6 +324,7 @@ export async function runDesktopChat(args) {
     try { value = await response.json() }
     catch { throw new TridentError('adapter_failed', '无法读取 Trident 响应。') }
     if (!response.ok) throw new TridentError(value.error?.code ?? 'internal', typeof value.error === 'string' ? value.error : value.error?.message ?? `HTTP ${response.status}`)
+    if (path === '/inbox' && response.headers.get('X-Trident-Inbox-More') === 'true') onMore()
     return value
   }
   let result
@@ -269,7 +379,7 @@ export async function runDesktopChat(args) {
     const endpoints = await api('GET', '/endpoints')
     const actual = endpoints.find(endpoint => endpoint.id === binding.endpointId)
     if (!actual || actual.nativeId !== binding.endpoint.nativeId || actual.cwd !== binding.endpoint.cwd || actual.surface !== 'claude') throw Error('Pinned Claude binding no longer matches the hub')
-    result = installClaudeHooks(binding, { maintenanceEndpointId: flags['maintenance-endpoint'], claudeUrl: flags['claude-url'] })
+    result = installClaudeHooks(binding, { python: flags.python, maintenanceEndpointId: flags['maintenance-endpoint'], claudeUrl: flags['claude-url'] })
   } else throw Error('Unknown desktop chat command')
   console.log(JSON.stringify(result, null, 2))
 }

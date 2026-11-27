@@ -5,10 +5,7 @@ import type { ContentBlock } from '@trident/protocol'
  * single segment so Markdown spans block boundaries; non-text blocks stay
  * separate and act as separators between the text runs around them.
  */
-export type ContentSegment =
-  | { type: 'text'; text: string }
-  | { type: 'resource_link'; name: string; uri: string }
-  | { type: 'image'; mimeType: string }
+export type ContentSegment = ContentBlock
 
 /**
  * Collapse runs of adjacent `text` blocks into one segment, preserving the
@@ -31,7 +28,7 @@ export function mergeTextBlocks(content: ContentBlock[]): ContentSegment[] {
     } else if (block.type === 'resource_link') {
       segments.push({ type: 'resource_link', name: block.name, uri: block.uri })
     } else {
-      segments.push({ type: 'image', mimeType: block.mimeType })
+      segments.push({ type: 'image', mimeType: block.mimeType, data: block.data })
     }
   }
   return segments

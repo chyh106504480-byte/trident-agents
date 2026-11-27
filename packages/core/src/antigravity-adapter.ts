@@ -4,9 +4,8 @@ import type { AdapterEventPayload, AgentDescriptor, AgentId, EffortOption, Model
 import { assertSessionScope, createEmitter } from './adapter.js'
 import type { AgentAdapter } from './adapter.js'
 import { probeAgent, quotaUsageModels } from './agents.js'
-import { ANTIGRAVITY_DISABLED_REMEDY, antigravityHostHome, createAntigravitySandbox, runAntigravityProcess } from './antigravity-sandbox.js'
+import { ANTIGRAVITY_DISABLED_REMEDY, antigravityEnv, createAntigravitySandbox, runAntigravityProcess } from './antigravity-sandbox.js'
 import type { AntigravitySandboxOptions, AntigravitySandboxSession } from './antigravity-sandbox.js'
-import { PROXY_VARIABLES } from './gemini-sandbox.js'
 import type { Logger } from './logger.js'
 
 /** A dedicated session factory supplies the persisted sandbox identity on create and resume. */
@@ -20,12 +19,15 @@ export type AntigravityAdapterOptions = AntigravitySandboxOptions & {
   usageTimeoutMs?: number
   /** Timeout in milliseconds for reading the catalog via `agy models`. Default 30_000. */
   catalogTimeoutMs?: number
+  /** Grace period for agy to resume its event stream or exit after an error. */
+  errorSilenceMs?: number
 }
 
 // Only real thinking effort labels split an id; variant names like "(Neon)" stay part of the base model.
 const EFFORT_ORDER: readonly string[] = ['low', 'medium', 'high', 'xhigh', 'max']
 const DEFAULT_CATALOG_TTL_MS = 3_600_000
 const DEFAULT_USAGE_TIMEOUT_MS = 30_000
+const DEFAULT_ERROR_SILENCE_MS = 60_000
 
 type Session = {
   cwd: string
@@ -38,6 +40,35 @@ type Session = {
 const record = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
 const number = (value: unknown): number | null => typeof value === 'number' && Number.isFinite(value) ? value : null
 const text = (value: unknown): string => (typeof value === 'string' ? value : JSON.stringify(value) ?? 'Antigravity 未说明错误。').slice(0, 500)
+
+/** Fixed Chinese advice appended on Google region blocks; contains no quota or reset-time tokens. */
+export const ANTIGRAVITY_LOCATION_REMEDY =
+  'Google 判定当前网络出口所在地区不支持这个 API，多半是代理节点的问题：请给 Antigravity 换一个受支持地区的节点后重试。'
+
+const FIXED_STDERR_LOCATION_ERROR = 'User location is not supported for the API use.'
+const LOCATION_ERROR_PATTERN = /User location is not supported/iu
+// Match only agy's verified failure prefixes, never arbitrary Print mode logs or tool output citations.
+const STDERR_FAILURE_PREFIX = /^(?:(?:Error:\s+)?Eligibility check failed:|Error:\s+FAILED_PRECONDITION\b|Print mode:\s+(?:SendUserMessage failed|eligibility check failed|conversation update stream failed|run ended with error and no response|stream failed before the cascade started|turn ended with error after partial response):)\s*\S/u
+
+const resultLocationDiagnostic = (error: unknown): string | undefined => {
+  const fields = record(error)
+    ? [error.message, error.short_error, error.detail, record(error.error) ? error.error.message : error.error]
+    : [error]
+  return fields.find((value): value is string => typeof value === 'string' && LOCATION_ERROR_PATTERN.test(value))
+}
+
+const hasStderrLocationFailure = (line: string): boolean => {
+  const trimmed = line.trim()
+  if (trimmed.startsWith('AGY_ERROR:')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed.slice('AGY_ERROR:'.length))
+      return record(parsed) && typeof parsed.short_error === 'string' && LOCATION_ERROR_PATTERN.test(parsed.short_error)
+    } catch {
+      return false
+    }
+  }
+  return STDERR_FAILURE_PREFIX.test(trimmed) && LOCATION_ERROR_PATTERN.test(trimmed)
+}
 
 /** Parses only the usage command result, rejecting incomplete evidence of recovery. */
 export function parseAntigravityQuotaUsage(stdout: string, agentId: AgentId, checkedAt: number, models: ModelOption[] | null): QuotaUsage | null {
@@ -110,8 +141,7 @@ export function createAntigravityAdapter(opts: AntigravityAdapterOptions): Agent
     const loading = (async () => {
       try {
         const result = await runAntigravityProcess({ command: descriptor.command, args: ['models'],
-          cwd: opts.session?.cwd ?? process.cwd(), env: { PATH: process.env.PATH, HOME: antigravityHostHome(),
-            ...Object.fromEntries(PROXY_VARIABLES.filter((name) => process.env[name] && !process.env[name]!.includes('@')).map((name) => [name, process.env[name]])) },
+          cwd: opts.session?.cwd ?? process.cwd(), env: antigravityEnv(),
           signal: AbortSignal.any([lifetime.signal, ...(signal ? [signal] : [])]), timeoutMs: opts.catalogTimeoutMs ?? 30_000 })
         if (result.code !== 0 || !result.clean) throw new TridentError('adapter_failed', '模型列表读取失败。')
         const bases = new Map<string, ModelOption>()
@@ -202,8 +232,7 @@ export function createAntigravityAdapter(opts: AntigravityAdapterOptions): Agent
           const [result, list] = await Promise.all([
             runAntigravityProcess({ command: descriptor.command,
               args: ['-p', '/usage', '--output-format', 'stream-json', '--print-timeout', '60s'],
-              cwd: opts.session?.cwd ?? process.cwd(), env: { PATH: process.env.PATH, HOME: antigravityHostHome(),
-                ...Object.fromEntries(PROXY_VARIABLES.filter((name) => process.env[name] && !process.env[name]!.includes('@')).map((name) => [name, process.env[name]])) },
+              cwd: opts.session?.cwd ?? process.cwd(), env: antigravityEnv(),
               signal: combined, timeoutMs: usageTimeoutMs }),
             loadModels(combined),
           ])
@@ -264,6 +293,9 @@ export function createAntigravityAdapter(opts: AntigravityAdapterOptions): Agent
       available()
       const session = get(externalId)
       if (session.turn) throw new TridentError('session_busy', 'Antigravity 会话正在执行。')
+      if (content.some((block) => block.type === 'image')) {
+        throw new TridentError('not_supported', `${descriptor.label} 暂不收图，请发送文字。`)
+      }
       const controller = new AbortController()
       const effort = effectiveEffort(session.model, session.effort)
       const model = session.model && effort ? `${session.model}-${effort}` : session.model
@@ -273,14 +305,46 @@ export function createAntigravityAdapter(opts: AntigravityAdapterOptions): Agent
       const done = Promise.resolve().then(async (): Promise<{ stopReason: string }> => {
         let candidate = false
         let failure: string | null = null
+        let resultLocation: string | undefined
+        let stderrLocation: string | undefined
+        let streamLocation: string | undefined
+        let hasExplicitResultError = false
+        let errorTimer: ReturnType<typeof setTimeout> | undefined
+        let silenceFailure: TridentError | undefined
+        const locationFailure = (silentMessage?: string): TridentError | undefined => {
+          if (!resultLocation && !stderrLocation && !streamLocation) return undefined
+          if (resultLocation) log(externalId, 'warn', resultLocation)
+          if (stderrLocation) log(externalId, 'warn', stderrLocation)
+          if (streamLocation && streamLocation !== resultLocation) log(externalId, 'warn', streamLocation)
+          let message = FIXED_STDERR_LOCATION_ERROR
+          // The watchdog already exposes the uncut provider error, including any reset time.
+          if (hasExplicitResultError) message = silentMessage ?? failure ?? message
+          else if (!stderrLocation && silentMessage !== undefined) message = silentMessage
+          return new TridentError('adapter_failed', `${message}\n${ANTIGRAVITY_LOCATION_REMEDY}`)
+        }
+        const watchError = (detail: unknown, line: string): void => {
+          const message = record(detail) ? detail.message : detail
+          errorTimer = setTimeout(() => {
+            if (combined.aborted) return
+            // Some error_message steps carry no text; keep the original event as the only evidence.
+            silenceFailure = new TridentError('adapter_failed', typeof message === 'string' ? message : line)
+            controller.abort()
+          }, opts.errorSilenceMs ?? DEFAULT_ERROR_SILENCE_MS)
+        }
         const args = ['-p', content.map((block) => block.type === 'text' ? block.text : JSON.stringify(block)).join('\n'),
           '--output-format', 'stream-json', '--dangerously-skip-permissions', '--disable-slash-commands']
         if (model) args.push('--model', model)
         if (resumeId) args.push('--conversation', resumeId)
         const onLine = (line: string): void => {
+          clearTimeout(errorTimer)
           try {
             const obj: unknown = JSON.parse(line)
             if (!record(obj)) { log(externalId, 'debug', line); return }
+            if (obj.event === 'error') {
+              const detail = obj.error ?? obj.message
+              streamLocation ??= resultLocationDiagnostic(detail)
+              watchError(detail, line)
+            }
             if (obj.event === 'init' && typeof obj.conversation_id === 'string' && obj.conversation_id) {
               session.resumeId = obj.conversation_id
               emit(externalId, { kind: 'session.updated', patch: { resumeId: obj.conversation_id } })
@@ -289,6 +353,11 @@ export function createAntigravityAdapter(opts: AntigravityAdapterOptions): Agent
             }
             if (obj.event === 'step_update' && record(obj.step_update)) {
               const step = obj.step_update
+              if (step.step_type === 'error_message') {
+                const detail = step.error_message ?? step.error ?? step.message ?? step.text_delta ?? step.text
+                streamLocation ??= resultLocationDiagnostic(detail)
+                watchError(detail, line)
+              }
               if (step.step_type === 'agent_response' && typeof step.text_delta === 'string') {
                 emit(externalId, { kind: 'message.delta', role: 'assistant', text: step.text_delta })
                 return
@@ -319,8 +388,11 @@ export function createAntigravityAdapter(opts: AntigravityAdapterOptions): Agent
                 emit(externalId, { kind: 'usage', used: number(usage.total_tokens), max: null,
                   ...(number(usage.cache_read_tokens) !== null ? { cached: number(usage.cache_read_tokens)! } : {}) })
               } else {
+                watchError(result.error, line)
                 if (failure === null) {
                   failure = text(result.error)
+                  hasExplicitResultError = result.error !== undefined && result.error !== null && result.error !== ''
+                  resultLocation = resultLocationDiagnostic(result.error)
                 }
               }
               return
@@ -331,22 +403,34 @@ export function createAntigravityAdapter(opts: AntigravityAdapterOptions): Agent
         try {
           const prepared = await session.sandbox.prepare({ ...process.env, ...descriptor.env }, descriptor.command, args, combined)
           if (!versionLogged) { log(externalId, 'info', `Antigravity version: ${prepared.version}`); versionLogged = true }
-          const result = await runAntigravityProcess({ ...prepared, signal: combined, onLine })
-          if (result.code !== 0 || !result.clean || !candidate) {
-            // Only result.error can signal quota; stderr is diagnostic context, not provider evidence.
+          const result = await runAntigravityProcess({ ...prepared, signal: combined, onLine,
+            onStderrLine: (line) => {
+              if (stderrLocation === undefined && hasStderrLocationFailure(line)) stderrLocation = line
+            },
+          })
+          if (silenceFailure) throw silenceFailure
+          const processFailed = result.code !== 0 || !result.clean || !candidate
+          if (!processFailed && failure === null) return { stopReason: 'end_turn' }
+          const localized = locationFailure()
+          if (processFailed) {
+            // Quota recognition sees the failure message, so stderr remains in the warn log.
             const diagnostic = `Antigravity 进程未成功完成（exit ${result.code}）。${result.stderr ? `\n${result.stderr}` : ''}`
-            if (failure === null) {
+            if (failure === null && localized === undefined) {
               throw new TridentError('adapter_failed', diagnostic, { antigravityDiagnosticOnly: true })
             }
             log(externalId, 'warn', diagnostic)
           }
+          if (localized) throw localized
           if (failure !== null) throw new TridentError('adapter_failed', failure)
           return { stopReason: 'end_turn' }
-        } catch (error) {
+        } catch (cause) {
+          const error = silenceFailure ? locationFailure(silenceFailure.message) ?? silenceFailure : cause
           if (error instanceof TridentError && error.code === 'cancelled') return { stopReason: 'cancelled' }
           const failed = TridentError.from(error, 'adapter_failed')
           emit(externalId, { kind: 'error', code: failed.code, message: failed.message })
           throw failed
+        } finally {
+          clearTimeout(errorTimer)
         }
       })
       session.turn = { controller, done }

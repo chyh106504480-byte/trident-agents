@@ -431,6 +431,7 @@ export function defaultDescriptors(repoRoot: string): AgentDescriptor[] {
     },
     {
       id: 'claude',
+      acceptsImages: true,
       kind: 'claude',
       label: 'Claude Code',
       blurb: 'Anthropic 官方 agent 运行时，通过 ACP 驱动',
@@ -464,6 +465,7 @@ export function defaultDescriptors(repoRoot: string): AgentDescriptor[] {
     },
     {
       id: 'codex',
+      acceptsImages: true,
       kind: 'codex',
       label: 'Codex',
       blurb: 'OpenAI 官方 agent 运行时，通过命令行驱动',
@@ -474,7 +476,7 @@ export function defaultDescriptors(repoRoot: string): AgentDescriptor[] {
       transport: 'codex-exec',
       command: 'codex',
       args: [],
-      defaultModel: 'gpt-6.1-sol',
+      defaultModel: 'gpt-6.2-sol',
       enabled: true,
     },
     {
@@ -492,6 +494,7 @@ export function defaultDescriptors(repoRoot: string): AgentDescriptor[] {
     },
     {
       id: 'agy',
+      acceptsImages: false,
       kind: 'antigravity',
       label: 'Antigravity',
       blurb: 'Antigravity CLI，通过独立 OS 沙箱使用 Google AI Pro 订阅。',

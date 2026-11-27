@@ -2,8 +2,8 @@ import { spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { accessSync, constants, readFileSync, statSync } from 'node:fs'
-import { open, opendir, stat } from 'node:fs/promises'
-import { homedir } from 'node:os'
+import { chmod, lstat, mkdtemp, open, opendir, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
 import path from 'node:path'
 import { createInterface } from 'node:readline'
 import zlib from 'node:zlib'
@@ -22,6 +22,8 @@ export type CodexAdapterOptions = {
   logger: Logger
   /** Codex state directory override, used by isolated callers and tests. */
   codexHome?: string
+  /** Base directory for private per-turn image files; defaults to the system temp directory. */
+  imageTempDir?: string
   /** `codex mcp list` probe limit; only tests shorten it. */
   mcpProbeTimeoutMs?: number
 }
@@ -40,6 +42,12 @@ type CodexSession = {
 
 /** `codex mcp list` takes over 6 s on a loaded machine; a short limit refused every restricted turn. */
 const MCP_PROBE_TIMEOUT_MS = 30_000
+const IMAGE_DIR_PREFIX = 'trident-codex-images-'
+const IMAGE_EXTENSIONS = new Map(Object.entries({
+  'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif',
+}))
+// The Codex CLI requires prompt text even when the user sends only images.
+const IMAGE_ONLY_PROMPT = '请查看附图。'
 
 /**
  * The sandbox every Codex turn runs in, new thread or resumed.
@@ -72,6 +80,28 @@ export const CODEX_SANDBOX_ARGS: readonly string[] = [
   '-c', 'sandbox_workspace_write.writable_roots=[]',
 ]
 
+const TOML_BARE_KEY = /^[A-Za-z0-9_-]+$/
+
+type RegisteredMcpServer = {
+  name: string
+  enabled: boolean
+  transport?: {
+    type: string
+    command?: string
+    url?: string
+  }
+}
+
+type McpProbeEntry = Pick<RegisteredMcpServer, 'name' | 'enabled'> & Record<string, unknown>
+
+const isMcpServerList = (value: unknown): value is McpProbeEntry[] => {
+  if (!Array.isArray(value)) return false
+  for (const entry of value) {
+    if (!isRecord(entry) || typeof entry.name !== 'string' || typeof entry.enabled !== 'boolean') return false
+  }
+  return true
+}
+
 /** Options rebuilt for every Codex turn, including resumed threads. */
 export type CodexTurnOptions = {
   threadId: string | null
@@ -79,12 +109,17 @@ export type CodexTurnOptions = {
   model: string | null
   effort?: string | null
   text: string
+  /** Local attachment paths in the order supplied by the hub. */
+  images?: string[]
   access?: SessionAccess
   hubTools?: boolean
   leadTaskId?: string | null
-  tridentRegistered?: boolean
-  windowsRegistered?: boolean
+  registeredMcpServers?: readonly RegisteredMcpServer[]
 }
+
+const isRestrictedTurn = (turn: Pick<CodexTurnOptions, 'access' | 'hubTools' | 'leadTaskId'>): boolean => (
+  turn.access === 'read-only' || turn.hubTools === false || Boolean(turn.leadTaskId)
+)
 
 /**
  * The `codex` argument vector for one turn.
@@ -104,14 +139,27 @@ export type CodexTurnOptions = {
  * The prompt goes after `--`, so a message that starts with `-` is read as the
  * prompt rather than rejected as an unknown flag.
  *
- * T76a keeps both access controls global, before `exec`: read-only replaces
- * `workspace-write`, while `hubTools: false` adds
- * `-c mcp_servers.trident.enabled=false` only when `tridentRegistered` is true.
- * `prompt` performs that registration probe; this pure function never spawns.
+ * T76a keeps both access and MCP controls global, before `exec`: read-only
+ * replaces `workspace-write`, and every restricted turn (`read-only`,
+ * `hubTools: false` or `leadTaskId`) pins supported MCP servers off with
+ * `-c mcp_servers.<name>.enabled=false` — except `trident`, which is disabled
+ * only when `hubTools === false` and kept (with lead overrides on `leadTaskId`)
+ * otherwise. MCP subprocesses run outside Codex's local sandbox, so any user
+ * server left enabled could bypass read-only and no-network limits. `prompt`
+ * probes `codex mcp list --json` once per restricted turn; this pure function
+ * never spawns.
  */
 export function codexExecArgs(turn: CodexTurnOptions): string[] {
   assertSessionScope(turn)
-  if (turn.leadTaskId && turn.tridentRegistered !== true) {
+  const restricted = isRestrictedTurn(turn)
+  if (restricted && turn.registeredMcpServers === undefined) {
+    throw new TridentError('not_supported', '受限 Codex 会话需要先确认已注册的 MCP 服务器列表。')
+  }
+  const { registeredMcpServers: servers = [] } = turn
+  if (!isMcpServerList(servers)) {
+    throw new TridentError('not_supported', 'Codex MCP 注册列表无效，每项都必须包含字符串名称和布尔启用状态。')
+  }
+  if (turn.leadTaskId && !servers.some((server) => server.name === 'trident' && server.enabled)) {
     throw new TridentError('not_supported', 'Lead 需要已确认启用的 Trident MCP 注册。')
   }
   const args = [...CODEX_SANDBOX_ARGS]
@@ -119,8 +167,34 @@ export function codexExecArgs(turn: CodexTurnOptions): string[] {
     const sandboxAt = args.indexOf('--sandbox')
     if (sandboxAt >= 0) args[sandboxAt + 1] = 'read-only'
   }
-  if (turn.hubTools === false && turn.tridentRegistered) {
-    args.push('-c', 'mcp_servers.trident.enabled=false')
+  // MCP subprocesses run outside Codex's local sandbox, so restricted turns disable every user server.
+  if (restricted) {
+    for (const { name, enabled, transport: rawTransport } of servers) {
+      if (name === 'trident') {
+        if (turn.hubTools === false) args.push('-c', 'mcp_servers.trident.enabled=false')
+        continue
+      }
+      if (!TOML_BARE_KEY.test(name)) {
+        throw new TridentError(
+          'not_supported',
+          `已注册的 Codex MCP 服务器「${name}」名称不是合法裸键，受限会话无法安全禁用；请将其改名为仅含字母、数字、下划线或连字符。`,
+        )
+      }
+      // Pin known transports even if another process enables the server after the probe.
+      // Same-type placeholders satisfy Codex's config parser without exposing transport credentials in argv.
+      const transport = isRecord(rawTransport) ? rawTransport : undefined
+      let transportOverride: string
+      if (transport?.type === 'stdio' && textValue(transport.command)?.trim()) {
+        transportOverride = 'command="false"'
+      } else if (transport?.type === 'streamable_http' && textValue(transport.url)?.trim()) {
+        transportOverride = 'url="http://127.0.0.1:9/trident-disabled"'
+      } else {
+        // An already-disabled server can be skipped here because its transport cannot be pinned safely.
+        if (!enabled) continue
+        throw new TridentError('not_supported', `已注册的 Codex MCP 服务器「${name}」的传输类型未知或缺少命令、网址，受限会话无法安全禁用。`)
+      }
+      args.push('-c', `mcp_servers.${name}.${transportOverride}`, '-c', `mcp_servers.${name}.enabled=false`)
+    }
   }
   if (turn.leadTaskId) {
     args.push('-c', `mcp_servers.trident.env.TRIDENT_LEAD_TASK=${JSON.stringify(turn.leadTaskId)}`)
@@ -129,24 +203,33 @@ export function codexExecArgs(turn: CodexTurnOptions): string[] {
       args.push('-c', `mcp_servers.trident.tools.${tool}.approval_mode="approve"`)
     }
   }
-  // A local read-only sandbox cannot contain side effects performed by a remote MCP server.
-  if (turn.windowsRegistered && (turn.access === 'read-only' || turn.hubTools === false || turn.leadTaskId)) {
-    args.push('-c', 'mcp_servers.windows.enabled=false')
-  }
   if (turn.effort) args.push('-c', `model_reasoning_effort="${turn.effort}"`)
   if (turn.threadId) args.push('exec', 'resume', turn.threadId, '--json', '--skip-git-repo-check')
   else args.push('exec', '--json', '--skip-git-repo-check', '-C', turn.cwd)
   if (turn.model) args.push('-m', turn.model)
+  for (const file of turn.images ?? []) args.push(`--image=${file}`)
   args.push('--', turn.text)
   return args
 }
 
 const CODEX_MODELS: ModelOption[] = [
   {
+    value: 'gpt-6.2-sol',
+    name: 'GPT-6.2-Sol',
+    group: 'GPT-6.2',
+    description: '最新一代主力，适合编码和日常工作',
+  },
+  {
+    value: 'gpt-6.2-astra',
+    name: 'GPT-6.2-Astra',
+    group: 'GPT-6.2',
+    description: '最强智能，留给最费脑的任务',
+  },
+  {
     value: 'gpt-6.1-sol',
     name: 'GPT-6.1-Sol',
     group: 'GPT-6.1',
-    description: '最新一代主力，适合编码和日常工作',
+    description: '上一代主力',
   },
   {
     value: 'gpt-6-astra',
@@ -210,13 +293,34 @@ const knownEffort = (value: string): Pick<EffortOption, 'name' | 'description'> 
   return option ? { name: option.name, description: option.description } : null
 }
 
-const modelDescription = (displayName: string, description?: string): string | undefined => {
-  if (description?.startsWith('Latest')) return '最新一代主力，适合编码和日常工作'
+const LATEST_SOL = '最新一代主力，适合编码和日常工作'
+
+/** Version parts of a `GPT-6.2`-style group, or null when the group has no number. */
+const generation = (group: string | undefined): number[] | null => {
+  const match = /^GPT-(\d+(?:\.\d+)*)$/iu.exec(group ?? '')
+  return match ? match[1]!.split('.').map(Number) : null
+}
+
+/** True when `left` is a later generation than `right` (`6.2` > `6.1` > `6`). */
+const laterGeneration = (left: number[], right: number[]): boolean => {
+  for (let at = 0; at < Math.max(left.length, right.length); at++) {
+    const diff = (left[at] ?? 0) - (right[at] ?? 0)
+    if (diff !== 0) return diff > 0
+  }
+  return false
+}
+
+// OpenAI stopped opening its newest Sol's description with "Latest" at GPT-6.2, so the
+// newest Sol generation in the catalog decides which Sol is current (a newer Astra alone does
+// not demote it); the prefix is only a fallback for names without a version.
+const modelDescription = (displayName: string, description: string | undefined, newest: boolean): string | undefined => {
   const series = /^GPT-[^-]+-([^-]+)$/iu.exec(displayName)?.[1]?.toLowerCase()
-  if (series === 'astra') return '最强智能，留给最费脑的任务'
   if (series === 'sol') {
+    if (newest) return LATEST_SOL
     return description?.startsWith('Older') ? '较早一代主力' : '上一代主力'
   }
+  if (description?.startsWith('Latest')) return LATEST_SOL
+  if (series === 'astra') return '最强智能，留给最费脑的任务'
   if (series === 'luna') return '快、便宜，适合简单任务'
   if (series === 'terra') return '较早一代，均衡，适合常规任务'
   return description
@@ -228,6 +332,8 @@ const parseCatalog = (value: unknown): CodexCatalog | null => {
     model: ModelOption
     priority: number
     levels: { effort: string; description?: string }[]
+    description: string | undefined
+    generation: number[] | null
   }[] = []
   for (const candidate of value.models) {
     if (!isRecord(candidate) || candidate.visibility !== 'list') continue
@@ -249,15 +355,25 @@ const parseCatalog = (value: unknown): CodexCatalog | null => {
         value: candidate.slug,
         name: candidate.display_name,
         ...(group ? { group } : {}),
-        ...(modelDescription(candidate.display_name, description) !== undefined
-          ? { description: modelDescription(candidate.display_name, description) }
-          : {}),
       },
       priority: typeof candidate.priority === 'number' ? candidate.priority : Number.MAX_SAFE_INTEGER,
       levels,
+      description,
+      generation: generation(group),
     })
   }
   if (entries.length === 0) return null
+  const isSol = (name: string): boolean => /^GPT-[^-]+-sol$/iu.test(name)
+  const newestGeneration = entries.reduce<number[] | null>((best, entry) =>
+    isSol(entry.model.name) && entry.generation && (!best || laterGeneration(entry.generation, best))
+      ? entry.generation : best, null)
+  for (const entry of entries) {
+    const newest = entry.generation && newestGeneration
+      ? !laterGeneration(newestGeneration, entry.generation)
+      : entry.description?.startsWith('Latest') === true
+    const text = modelDescription(entry.model.name, entry.description, newest)
+    if (text !== undefined) entry.model.description = text
+  }
   entries.sort((left, right) => left.priority - right.priority || left.model.value.localeCompare(right.model.value))
   const firstSeen = new Map<string, string | undefined>()
   for (const entry of entries) {
@@ -544,6 +660,47 @@ export function createCodexAdapter(opts: CodexAdapterOptions): AgentAdapter {
   const catalogFile = path.join(codexHome, 'models_cache.json')
   let catalogCache: { mtimeMs: number; size: number; catalog: CodexCatalog } | null = null
   let started = false
+  const imageDirs = new Set<string>()
+  // stop() can run while mkdtemp is still allocating the directory.
+  const allocatingImageDirs = new Set<Promise<string>>()
+  let sweptImages = false
+
+  const warnImageCleanup = (error: unknown): void => {
+    opts.logger.warn('Codex 图片临时目录清理失败', { error: String(error) })
+  }
+  const removeImageDirs = async (dirs: (string | Promise<string>)[]): Promise<void> => {
+    let timer: NodeJS.Timeout | undefined
+    try {
+      await Promise.race([
+        Promise.all(dirs.map(async (entry) => {
+          try {
+            const dir = await entry
+            await rm(dir, { recursive: true, force: true })
+            imageDirs.delete(dir)
+          } catch (error) { warnImageCleanup(error) }
+        })),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(() => {
+            warnImageCleanup('超过 5 秒')
+            resolve()
+          }, 5_000)
+          timer.unref()
+        }),
+      ])
+    } finally { clearTimeout(timer) }
+  }
+
+  const sweepImageDirs = async (base: string): Promise<void> => {
+    const cutoff = Date.now() - 24 * 60 * 60 * 1000
+    for (const entry of await readdir(base, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !entry.name.startsWith(IMAGE_DIR_PREFIX)) continue
+      const dir = path.join(base, entry.name)
+      try {
+        const info = await lstat(dir)
+        if (info.isDirectory() && info.mtimeMs < cutoff) await removeImageDirs([dir])
+      } catch (error) { warnImageCleanup(error) }
+    }
+  }
 
   const catalog = (): CodexCatalog => {
     try {
@@ -637,124 +794,14 @@ export function createCodexAdapter(opts: CodexAdapterOptions): AgentAdapter {
     if (child) interrupt(child)
   }
 
-  /** A lead requires positive proof; a tool-isolated worker disables uncertain registrations. */
-  const hasTridentRegistration = (
-    externalId: string,
+  /** Probes the exact turn runtime once; any failure or ambiguity refuses the restricted turn before model execution. */
+  const listRegisteredMcpServers = (
     cwd: string,
-    signal?: AbortSignal,
-    lead?: { command: string; env: NodeJS.ProcessEnv },
-    probeRuntime?: { command: string; env: NodeJS.ProcessEnv },
-  ): Promise<boolean> => {
-    if (signal?.aborted) return Promise.resolve(true)
-    return new Promise<boolean>((resolve, reject) => {
-      const assumeRegistered = (reason: string): void => {
-        // An uncertain result must fail closed: a bootstrap error is safer than
-        // letting a worker run with Trident tools still reachable.
-        emitLog(
-          externalId,
-          'warn',
-          `Trident MCP 注册探测结果不确定（${reason}），为避免无保护运行，已按已注册处理。`,
-        )
-        resolve(true)
-      }
-      let child: ChildProcess
-      try {
-        child = spawn(lead?.command ?? probeRuntime?.command ?? descriptor.command, [...descriptor.args, 'mcp', 'get', 'trident', ...(lead ? ['--json'] : [])], {
-          cwd,
-          ...((lead ?? probeRuntime) ? { env: (lead ?? probeRuntime)!.env } : {}),
-          stdio: lead ? ['ignore', 'pipe', 'ignore'] : 'ignore',
-          detached: true,
-        })
-      } catch (error) {
-        if (lead) reject(new TridentError('not_supported', 'Lead 的 Trident MCP 注册探测无法运行。'))
-        else assumeRegistered(error instanceof Error ? error.message : String(error))
-        return
-      }
-      trackChild(child)
-      let output = ''
-      let overflow = false
-      child.stdout?.on('data', (chunk: Buffer) => {
-        if (output.length + chunk.length > 64 * 1024) overflow = true
-        else output += chunk.toString('utf8')
-      })
-      let settled = false
-      let timer: ReturnType<typeof setTimeout> | undefined
-      let onAbort = (): void => {}
-      const finish = (registered: boolean): void => {
-        if (settled) return
-        settled = true
-        if (timer !== undefined) clearTimeout(timer)
-        signal?.removeEventListener('abort', onAbort)
-        if (lead && !signal?.aborted) {
-          let confirmed = false
-          try {
-            const registration: unknown = JSON.parse(output)
-            confirmed = registered && !overflow && isRecord(registration)
-              && registration.name === 'trident' && registration.enabled === true
-              && (registration.disabled_reason === undefined || registration.disabled_reason === null)
-          } catch {
-            // Exit zero alone does not prove that the bridge is enabled.
-          }
-          if (!confirmed) {
-            reject(new TridentError('not_supported', 'Lead 需要确认已注册且启用的 Trident MCP；探测缺失、失败或结果不明确。'))
-            return
-          }
-        }
-        resolve(registered)
-      }
-      onAbort = (): void => {
-        signalTree(child, 'SIGKILL')
-        finish(true)
-      }
-      timer = setTimeout(() => {
-        signalTree(child, 'SIGKILL')
-        if (lead) { finish(false); return }
-        emitLog(
-          externalId,
-          'warn',
-          'Trident MCP 注册探测结果不确定（30 秒超时），为避免无保护运行，已按已注册处理。',
-        )
-        finish(true)
-      }, opts.mcpProbeTimeoutMs ?? MCP_PROBE_TIMEOUT_MS)
-      timer.unref?.()
-      child.once('error', (error) => {
-        if (settled) return
-        if (signal?.aborted) finish(true)
-        else {
-          if (lead) { finish(false); return }
-          emitLog(
-            externalId,
-            'warn',
-            `Trident MCP 注册探测结果不确定（${error.message}），为避免无保护运行，已按已注册处理。`,
-          )
-          finish(true)
-        }
-      })
-      child.once('close', (code, exitSignal) => {
-        void whenGroupGone(child).then((gone) => {
-          if (gone) liveChildren.delete(child)
-        })
-        if (settled) return
-        if (lead) { finish(code === 0 && exitSignal === null); return }
-        if (code === 1) finish(false)
-        else if (code === 0 || signal?.aborted) finish(true)
-        else {
-          emitLog(
-            externalId,
-            'warn',
-            `Trident MCP 注册探测结果不确定（退出码 ${code ?? '无'}，信号 ${exitSignal ?? '无'}），为避免无保护运行，已按已注册处理。`,
-          )
-          finish(true)
-        }
-      })
-      signal?.addEventListener('abort', onAbort, { once: true })
-      if (signal?.aborted) onAbort()
-    })
-  }
-
-  /** Probes the exact turn runtime; uncertainty refuses the restricted turn before model execution. */
-  const hasWindowsRegistration = (cwd: string, runtime: { command: string; env: NodeJS.ProcessEnv }, signal: AbortSignal): Promise<boolean> => {
-    if (signal.aborted) return Promise.resolve(false)
+    runtime: { command: string; env: NodeJS.ProcessEnv },
+    signal: AbortSignal,
+    requireEnabledTrident: boolean,
+  ): Promise<RegisteredMcpServer[]> => {
+    if (signal.aborted) return Promise.resolve([])
     return new Promise((resolve, reject) => {
       let child: ChildProcess
       try {
@@ -762,42 +809,71 @@ export function createCodexAdapter(opts: CodexAdapterOptions): AgentAdapter {
           cwd, env: runtime.env, stdio: ['ignore', 'pipe', 'pipe'], detached: true,
         })
       } catch {
-        reject(new TridentError('not_supported', '无法核对 Windows MCP 注册；已拒绝启动受限会话。'))
+        reject(new TridentError('not_supported', '无法核对 Codex MCP 注册列表；已拒绝启动受限会话。'))
         return
       }
       trackChild(child)
-      let output = ''
-      let diagnostic = ''
+      const output: Buffer[] = []
+      let bytes = 0
       let overflow = false
       let settled = false
       let timer: ReturnType<typeof setTimeout> | undefined
-      const fail = (): void => { reject(new TridentError('not_supported', 'Windows MCP 注册结果不明确；已拒绝启动受限会话。')) }
+      const fail = (message = 'Codex MCP 注册列表结果不明确；已拒绝启动受限会话。'): void => {
+        reject(new TridentError('not_supported', message))
+      }
       const done = (code: number | null, interrupted = false): void => {
         if (settled) return
         settled = true
         if (timer) clearTimeout(timer)
         signal.removeEventListener('abort', abort)
-        if (signal.aborted) { resolve(false); return }
-        if (interrupted) { fail(); return }
+        if (signal.aborted) { resolve([]); return }
+        if (interrupted || overflow || code !== 0) { fail(); return }
+        let parsed: unknown
         try {
-          const config: unknown = JSON.parse(output)
-          if (!overflow && code === 0 && Array.isArray(config) && config.every((entry) => isRecord(entry)
-            && typeof entry.name === 'string' && typeof entry.enabled === 'boolean')) {
-            resolve(config.some((entry) => isRecord(entry) && entry.name === 'windows'))
+          parsed = JSON.parse(Buffer.concat(output).toString('utf8'))
+        } catch {
+          // A successful exit with malformed output is not proof of absence.
+          fail()
+          return
+        }
+        if (!isMcpServerList(parsed)) {
+          fail()
+          return
+        }
+        if (requireEnabledTrident) {
+          const tridentEntries = parsed.filter((entry) => entry.name === 'trident')
+          const trident = tridentEntries.length === 1 ? tridentEntries[0] : undefined
+          if (
+            !trident
+            || trident.enabled !== true
+            || (trident.disabled_reason !== undefined && trident.disabled_reason !== null)
+          ) {
+            fail('Lead 需要确认已注册且启用的 Trident MCP；探测缺失、失败或结果不明确。')
             return
           }
-        } catch { /* A successful exit with malformed output is not proof of absence. */ }
-        fail()
+        }
+        resolve(parsed.map(({ name, enabled, transport }) => ({
+          name,
+          enabled,
+          transport: isRecord(transport) && typeof transport.type === 'string' ? {
+            type: transport.type,
+            command: textValue(transport.command) ?? undefined,
+            url: textValue(transport.url) ?? undefined,
+          } : undefined,
+        })))
       }
       const append = (chunk: Buffer, stderr: boolean): void => {
-        if (output.length + diagnostic.length + chunk.length > 64 * 1024) { overflow = true; return }
-        if (stderr) diagnostic += chunk.toString('utf8')
-        else output += chunk.toString('utf8')
+        bytes += chunk.length
+        if (bytes > 64 * 1024) { overflow = true; return }
+        if (!stderr) output.push(chunk)
       }
       const abort = (): void => { signalTree(child, 'SIGKILL'); done(null, true) }
       child.stdout?.on('data', (chunk: Buffer) => append(chunk, false))
       child.stderr?.on('data', (chunk: Buffer) => append(chunk, true))
-      child.once('error', () => done(null))
+      child.once('error', () => {
+        if (child.pid === undefined) liveChildren.delete(child)
+        done(null, true)
+      })
       child.once('close', (code, exitSignal) => {
         void whenGroupGone(child).then((gone) => { if (gone) liveChildren.delete(child) })
         done(code, exitSignal !== null)
@@ -852,6 +928,7 @@ export function createCodexAdapter(opts: CodexAdapterOptions): AgentAdapter {
           liveChildren.delete(child)
         }),
       )
+      if (imageDirs.size || allocatingImageDirs.size) await removeImageDirs([...imageDirs, ...allocatingImageDirs])
       if (survivors.length > 0) {
         opts.logger.error('Codex process groups survived SIGKILL', { pids: survivors })
         // Keep them tracked, and FAIL: reporting a clean stop while a process is
@@ -943,9 +1020,10 @@ export function createCodexAdapter(opts: CodexAdapterOptions): AgentAdapter {
         .filter((block) => block.type === 'text')
         .map((block) => block.text)
         .join('\n\n')
-      let tridentRegistered: boolean | undefined
-      let windowsRegistered: boolean | undefined
-      let lead: { command: string; env: NodeJS.ProcessEnv } | undefined
+      let registeredMcpServers: RegisteredMcpServer[] | undefined
+      const imageBlocks = content.filter((block) => block.type === 'image')
+      let imageDir: string | undefined
+      let args: string[]
       let runtime = { command: descriptor.command, env: { ...agentEnvironment(descriptor), ...(opts.codexHome && { CODEX_HOME: opts.codexHome }) } }
       try {
         if (state.threadId && !threadTotals.has(state.threadId)) {
@@ -962,38 +1040,68 @@ export function createCodexAdapter(opts: CodexAdapterOptions): AgentAdapter {
         if (state.leadTaskId) {
           const env = agentEnvironment(descriptor)
           if (opts.codexHome) env.CODEX_HOME = opts.codexHome
-          lead = { command: leadCommand(descriptor.command, env), env }
-          runtime = lead
+          runtime = { command: leadCommand(descriptor.command, env), env }
         }
-        tridentRegistered = lead
-          ? await hasTridentRegistration(externalId, state.cwd, preparing.signal, lead)
-          : state.hubTools === false
-          ? await hasTridentRegistration(externalId, state.cwd, preparing.signal, undefined, runtime)
-          : undefined
-        if (state.access === 'read-only' || state.hubTools === false || state.leadTaskId) {
-          windowsRegistered = await hasWindowsRegistration(state.cwd, runtime, preparing.signal)
+        if (isRestrictedTurn(state)) {
+          registeredMcpServers = await listRegisteredMcpServers(
+            state.cwd,
+            runtime,
+            preparing.signal,
+            Boolean(state.leadTaskId),
+          )
         }
+        const images: string[] = []
+        if (imageBlocks.length && !preparing.signal.aborted && sessions.get(externalId) === state) {
+          const base = path.resolve(opts.imageTempDir ?? tmpdir())
+          if (!sweptImages) {
+            sweptImages = true
+            void sweepImageDirs(base).catch(warnImageCleanup)
+          }
+          try {
+            const allocation = mkdtemp(path.join(base, IMAGE_DIR_PREFIX))
+            allocatingImageDirs.add(allocation)
+            try {
+              imageDir = await allocation
+              imageDirs.add(imageDir)
+            } finally { allocatingImageDirs.delete(allocation) }
+            await chmod(imageDir, 0o700)
+            for (const block of imageBlocks) {
+              const ext = IMAGE_EXTENSIONS.get(block.mimeType)
+              if (!ext) throw new TridentError('adapter_failed', '图片格式不受支持')
+              const file = path.join(imageDir, `${images.length + 1}.${ext}`)
+              await writeFile(file, Buffer.from(block.data, 'base64'), {
+                mode: 0o600, flag: 'wx', signal: preparing.signal,
+              })
+              images.push(file)
+            }
+          } catch (error) {
+            if (!preparing.signal.aborted) throw new TridentError('adapter_failed', `写入 Codex 临时图片失败：${error}`)
+          }
+        }
+        if (preparing.signal.aborted || sessions.get(externalId) !== state) {
+          if (imageDir) await removeImageDirs([imageDir])
+          return { stopReason: 'cancelled' }
+        }
+        args = codexExecArgs({
+          threadId: state.threadId,
+          cwd: state.cwd,
+          model: state.model,
+          effort: state.effort,
+          text: images.length && !text ? IMAGE_ONLY_PROMPT : text,
+          images,
+          access: state.access,
+          hubTools: state.hubTools,
+          leadTaskId: state.leadTaskId,
+          registeredMcpServers,
+        })
+        assertAccepting('a new Codex turn')
+      } catch (error) {
+        if (imageDir) await removeImageDirs([imageDir])
+        throw error
       } finally {
         signal?.removeEventListener('abort', onAbort)
         if (state.preparing === preparing) state.preparing = null
       }
-      if (preparing.signal.aborted || sessions.get(externalId) !== state) {
-        return { stopReason: 'cancelled' }
-      }
-      const args = codexExecArgs({
-        threadId: state.threadId,
-        cwd: state.cwd,
-        model: state.model,
-        effort: state.effort,
-        text,
-        access: state.access,
-        hubTools: state.hubTools,
-        leadTaskId: state.leadTaskId,
-        tridentRegistered,
-        windowsRegistered,
-      })
-
-      assertAccepting('a new Codex turn')
       let child: ChildProcess
       try {
         child = spawn(runtime.command, [...descriptor.args, ...args], {
@@ -1009,6 +1117,7 @@ export function createCodexAdapter(opts: CodexAdapterOptions): AgentAdapter {
           detached: true,
         })
       } catch (error) {
+        if (imageDir) await removeImageDirs([imageDir])
         emitError(
           externalId,
           `Codex 启动失败：${error instanceof Error ? error.message : String(error)}`,
@@ -1223,8 +1332,10 @@ export function createCodexAdapter(opts: CodexAdapterOptions): AgentAdapter {
             if (gone) liveChildren.delete(child)
           })
           if (state.child === child) state.child = null
+          const cancelled = cancelledChildren.has(child)
+          if (imageDir) await removeImageDirs([imageDir])
 
-          if (cancelledChildren.has(child)) {
+          if (cancelled) {
             finish('cancelled')
             return
           }

@@ -7,10 +7,12 @@ import {
   formatWorkStart,
   nextWorkStart,
   ownerDisplay,
+  readOpenFolds,
   readSelection,
   relativeTime,
   resolveSelection,
   selectionAfterClose,
+  writeOpenFolds,
   writeSelection,
   type RosterInput,
 } from './studio-data.ts'
@@ -30,6 +32,10 @@ const session = (id: string, patch: Partial<SessionRecord> = {}): SessionRecord 
   tags: [],
   ...patch,
 })
+
+/** A conversation the owner opened: the hub tags it `opened-by:owner`. */
+const mine = (id: string, patch: Partial<SessionRecord> = {}): SessionRecord =>
+  session(id, { ...patch, tags: ['opened-by:owner', ...(patch.tags ?? [])] })
 
 const input = (patch: Partial<RosterInput> = {}): RosterInput => ({
   agents: [],
@@ -99,18 +105,38 @@ test('sessions are grouped per employee, newest first, hiding archived and task 
   const roster = buildRoster(
     input({
       sessions: [
-        session('a', { updatedAt: 10 }),
-        session('b', { updatedAt: 20 }),
-        session('c', { updatedAt: 30, tags: ['archived'] }),
-        session('d', { updatedAt: 40, tags: ['task:t1', 'worker'] }),
-        session('e', { agentId: 'codex', updatedAt: 5 }),
-        session('f', { agentId: 'unknown', updatedAt: 50 }),
+        mine('a', { updatedAt: 10 }),
+        mine('b', { updatedAt: 20 }),
+        mine('c', { updatedAt: 30, tags: ['archived'] }),
+        mine('d', { updatedAt: 40, tags: ['task:t1', 'worker'] }),
+        mine('e', { agentId: 'codex', updatedAt: 5 }),
+        mine('f', { agentId: 'unknown', updatedAt: 50 }),
       ],
     }),
   )
   assert.deepEqual(roster[0].sessions.map((s) => s.id), ['b', 'a'])
   assert.deepEqual(roster[1].sessions.map((s) => s.id), ['e'])
   assert.deepEqual(roster[2].sessions, [])
+  assert.deepEqual(roster.map((r) => r.others), roster.map(() => []))
+})
+
+test('sessions another agent opened, and untagged older ones, fold into others, newest first', () => {
+  const roster = buildRoster(
+    input({
+      sessions: [
+        mine('own', { updatedAt: 1 }),
+        session('by-codex', { updatedAt: 30, tags: ['opened-by:codex'] }),
+        session('legacy', { updatedAt: 20 }),
+        session('asked', { updatedAt: 40, tags: ['ask', 'opened-by:claude'] }),
+        session('gone', { updatedAt: 50, tags: ['opened-by:codex', 'archived'] }),
+        session('task', { updatedAt: 60, tags: ['task:t1', 'worker'] }),
+      ],
+      unread: new Set(['legacy']),
+    }),
+  )
+  assert.deepEqual(roster[0].sessions.map((s) => s.id), ['own'])
+  assert.deepEqual(roster[0].others.map((s) => s.id), ['asked', 'by-codex', 'legacy'])
+  assert.equal(roster[0].others.find((s) => s.id === 'legacy')?.unread, true)
 })
 
 test('state priority: waiting > error > running > idle', () => {
@@ -233,25 +259,60 @@ test('formatWorkStart prefixes tomorrow', () => {
 })
 
 test('resolveSelection keeps a live id, else falls back to the newest, else null', () => {
-  const sessions = [session('a', { updatedAt: 1 }), session('b', { updatedAt: 2 })]
+  const sessions = [mine('a', { updatedAt: 1 }), mine('b', { updatedAt: 2 })]
   assert.equal(resolveSelection('a', sessions), 'a')
   assert.equal(resolveSelection('gone', sessions), 'b')
   assert.equal(resolveSelection(null, sessions), 'b')
   assert.equal(resolveSelection('a', []), null)
-  assert.equal(resolveSelection('t', [session('t', { tags: ['task:1'] })]), null)
+  assert.equal(resolveSelection('t', [mine('t', { tags: ['task:1'] })]), null)
+})
+
+test('resolveSelection keeps a folded choice but never falls back into the fold', () => {
+  const sessions = [mine('own', { updatedAt: 1 }), session('theirs', { updatedAt: 9, tags: ['opened-by:codex'] })]
+  assert.equal(resolveSelection('theirs', sessions), 'theirs')
+  assert.equal(resolveSelection(null, sessions), 'own')
+  assert.equal(resolveSelection(null, [session('legacy', { updatedAt: 9 })]), null)
 })
 
 test('selectionAfterClose prefers a neighbour under the same employee', () => {
   const sessions = [
-    session('a', { updatedAt: 3 }),
-    session('b', { updatedAt: 2 }),
-    session('c', { updatedAt: 1 }),
-    session('x', { agentId: 'codex', updatedAt: 9 }),
+    mine('a', { updatedAt: 3 }),
+    mine('b', { updatedAt: 2 }),
+    mine('c', { updatedAt: 1 }),
+    mine('x', { agentId: 'codex', updatedAt: 9 }),
   ]
   assert.equal(selectionAfterClose('b', sessions), 'c')
   assert.equal(selectionAfterClose('c', sessions), 'b')
   assert.equal(selectionAfterClose('x', sessions), 'a')
-  assert.equal(selectionAfterClose('a', [session('a')]), null)
+  assert.equal(selectionAfterClose('a', [mine('a')]), null)
+})
+
+test('selectionAfterClose stays within the list the closed session was in', () => {
+  const sessions = [
+    mine('own', { updatedAt: 1 }),
+    session('f1', { updatedAt: 9, tags: ['opened-by:codex'] }),
+    session('f2', { updatedAt: 8 }),
+  ]
+  assert.equal(selectionAfterClose('f1', sessions), 'f2')
+  assert.equal(selectionAfterClose('own', sessions), null)
+  assert.equal(selectionAfterClose('f1', [mine('own', { agentId: 'codex' }), session('f1', { tags: ['opened-by:codex'] })]), 'own')
+})
+
+test('open folds survive a reload, and broken storage means folded', () => {
+  const store = new Map<string, string>()
+  const ok = { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v), removeItem: (k: string) => void store.delete(k) }
+  writeOpenFolds({ claude: true, codex: false }, ok)
+  assert.deepEqual(readOpenFolds(ok), { claude: true })
+  writeOpenFolds({ claude: false }, ok)
+  assert.equal(store.size, 0)
+  store.set('trident-studio-others-open', '["claude"]')
+  assert.deepEqual(readOpenFolds(ok), {})
+  store.set('trident-studio-others-open', '{"claude":"yes","codex":true}')
+  assert.deepEqual(readOpenFolds(ok), { codex: true })
+  const broken = { getItem: () => { throw new Error('no') }, setItem: () => { throw new Error('no') }, removeItem: () => { throw new Error('no') } }
+  assert.deepEqual(readOpenFolds(broken), {})
+  assert.doesNotThrow(() => writeOpenFolds({ claude: true }, broken))
+  assert.deepEqual(readOpenFolds(null), {})
 })
 
 test('selection storage tolerates missing and throwing storage', () => {
@@ -286,8 +347,8 @@ test('commonCwd picks the most used directory, then the most recently used, and 
 
 test('Antigravity roster groups conversations and hides task sessions', () => {
   const roster = buildRoster(input({ sessions: [
-    session('agy-chat', { agentId: 'agy' }),
-    session('agy-task', { agentId: 'agy', tags: ['task:tsk_example'] }),
+    mine('agy-chat', { agentId: 'agy' }),
+    mine('agy-task', { agentId: 'agy', tags: ['task:tsk_example'] }),
   ] }))
   const agy = roster.find((row) => row.id === 'agy')!
   assert.equal(agy.name, 'Antigravity')

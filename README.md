@@ -89,8 +89,8 @@ could bring cross-vendor review back, at a per-token cost.
 
 - macOS only (Apple Silicon tested); the UI and most messages are in Chinese.
 - Not yet tested from a clean Mac by someone without the author's setup.
-- Continuing existing Claude Code Desktop conversations is experimental and needs a Python
-  runtime Trident does not ship; see [docs/desktop-conversations.md](docs/desktop-conversations.md).
+- The listener for existing Claude Code Desktop conversations ships with Trident. It requires Python 3.9+
+  and accepts an absolute interpreter path via `prepare-claude --python`. See [docs/desktop-conversations.md](docs/desktop-conversations.md).
 - `docs/architecture.md` is the contract the code is held to, and the internals move fast.
 
 ## Requirements
@@ -161,10 +161,44 @@ consumer plans (Google AI Pro/Ultra) may not be driven by third-party applicatio
 so can get the account suspended. That is why `agy` is disabled by default: unless the hub runs
 with `TRIDENT_ANTIGRAVITY=1`, Trident does not start `agy`, read its models or quota, or drive the
 Antigravity App. Trident's `agy` adapter only supports the subscription login today; API-key
-support is on the roadmap. If you accept the risk and enable it anyway, set `"active": true` for
-`agy` in `trident.org.json`, install the hub with `TRIDENT_ANTIGRAVITY=1 npm run hub -- install`,
-and log in once with `mkdir -p -m 700 ~/.trident/agy-login && HOME=~/.trident/agy-login agy`. Its
-OAuth refresh token is then copied into its sandbox home, and its turns have network access.
+support is on the roadmap.
+
+## Full mode
+
+Full mode lets Antigravity take engineering tasks, with Codex and agy reviewing each other’s
+work. It requires an active Claude subscription with Claude Code access, a ChatGPT subscription
+with Codex access, and a Google AI Pro or Ultra subscription for Antigravity. Sign in to Claude
+Code (`claude auth login`) and Codex (`codex login`), then run these from the Trident checkout.
+
+```sh
+node scripts/init-project.mjs /path/to/project --full
+npm run hub -- install --full
+```
+
+The first command writes the full roster. Add `--force` if you intend to replace an existing
+`trident.org.json`. The first full-mode change asks you to type `I understand` or `我已了解`.
+If there is no terminal and no saved acknowledgement, pass `--i-understand-antigravity-risk`
+yourself after reading the risk notice. Both commands share the private acknowledgement file `~/.trident/antigravity-risk-ack`.
+
+Google says consumer plans do not support third-party control of Antigravity. Using agy through
+Trident violates Google’s terms and can lead to suspension or termination of your own Google
+account. Your account bears that risk. Trident cannot change Google’s terms or authorize this use.
+[Google Antigravity FAQ](https://antigravity.google/docs/faq)
+
+If the installer asks you to sign in, run its printed command in your terminal. The dedicated login lives in
+`~/.trident/agy-login` regardless of the hub data directory.
+
+```sh
+mkdir -p -m 700 ~/.trident/agy-login && AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true HOME=~/.trident/agy-login agy
+```
+
+Sign in to your Google account, exit agy, and rerun `npm run hub -- install --full`. Trident
+copies the OAuth refresh token into agy’s sandbox home, and agy turns have network access.
+
+To turn off full mode, run `npm run hub -- install --no-full`. Then set agy’s `active` to
+`false`, change the default assignee and Codex reviewer to `codex`, and remove Codex’s
+duplicate `reviewFallback`. You can also regenerate the default roster by rerunning
+`node scripts/init-project.mjs /path/to/project --force` without `--full`.
 
 ## Repository layout
 

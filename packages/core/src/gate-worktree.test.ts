@@ -749,20 +749,13 @@ describe('runGate', () => {
 })
 
 describe('codexSandboxArgv', () => {
-  it('matches the measured sandbox invocation exactly', () => {
-    assert.deepEqual(codexSandboxArgv(['npm', 'test']), [
-      'codex',
-      'sandbox',
-      '-c',
-      'sandbox_mode=workspace-write',
-      '-c',
-      'sandbox_workspace_write.network_access=false',
-      '-c',
-      'sandbox_workspace_write.writable_roots=[]',
-      '--',
-      'npm',
-      'test',
-    ])
+  it('selects the gate profile and passes only allowlisted variables to the inner command', () => {
+    const keys = ['PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TERM']
+    const argv = codexSandboxArgv(['npm', 'test'])
+    assert.deepEqual(argv.slice(0, 7), ['codex', 'sandbox', '-P', 'trident_gate', '--', '/usr/bin/env', '-i'])
+    assert.deepEqual(argv.slice(7, -2).sort(), keys.filter((key) => process.env[key] !== undefined)
+      .map((key) => `${key}=${process.env[key]}`).sort())
+    assert.deepEqual(argv.slice(-2), ['npm', 'test'])
   })
 })
 

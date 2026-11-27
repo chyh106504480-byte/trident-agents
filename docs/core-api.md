@@ -100,7 +100,10 @@ export function createSessionStore(opts?: StoreOptions): SessionStore
 Backed by `node:sqlite` (`DatabaseSync`), file `<dataDir>/trident.db`, `dataDir` =
 `process.env.TRIDENT_DATA_DIR` ?? `$XDG_DATA_HOME/trident` ?? `~/.trident`. Create the
 directory if missing. Enable `PRAGMA journal_mode = WAL` and `PRAGMA foreign_keys = ON`.
-Schema exactly as in `docs/architecture.md` §2.4; `tags` and event `payload` are JSON text.
+The base schema is described in `docs/architecture.md` §2.4. Both `tags` and event `payload` are JSON text.
+Shared Claude sessions also store `parkedPrompt` as JSON in the nullable `sessions.parked_prompt`
+TEXT column (§11). Opening an older database adds the column. Existing rows and malformed
+parked prompt data read back as `null`.
 
 `transcript` renders:
 - `last-assistant` — the text of the most recent `message` with role `assistant`
@@ -157,7 +160,7 @@ Descriptors, exactly:
 `docs/agent-notes.md` §2 for the `Authentication required` failure that made the whole
 family necessary.
 `dsh` has `defaultModel: '["deepseek-official","deepseek-v4-flash"]'`,
-`codex` has `defaultModel: 'gpt-6.1-sol'`, `claude` has `defaultModel: null`.
+`codex` has `defaultModel: 'gpt-6.2-sol'`, `claude` has `defaultModel: null`.
 
 Probe rules and remedy strings come from `docs/agent-notes.md` §5. When a binary is
 missing set `installed: false`, `enabled` stays whatever the descriptor said, and `remedy`
@@ -345,13 +348,14 @@ export function createCodexAdapter(opts: CodexAdapterOptions): AgentAdapter
   and stored alongside. Models and efforts come from Codex's own
   `~/.codex/models_cache.json` catalog (`CODEX_HOME` changes the directory): entries with
   `visibility: "list"` are ordered by `priority`, and efforts are reported per model. If
-  the catalog cannot be read, the adapter falls back to its built-in seven-model list:
-  GPT-6.1-Sol, GPT-6-Astra, GPT-6-Sol, GPT-6-Luna, GPT-5.6-Sol, GPT-5.6-Terra and
+  the catalog cannot be read, the adapter falls back to its built-in nine-model list:
+  GPT-6.2-Sol, GPT-6.2-Astra, GPT-6.1-Sol, GPT-6-Astra, GPT-6-Sol, GPT-6-Luna, GPT-5.6-Sol, GPT-5.6-Terra and
   GPT-5.6-Luna.
 - `prompt` spawns `codex` with the argv from `codexExecArgs` — the source's doc comment is
   the exact layout. Global flags come first (`CODEX_SANDBOX_ARGS`, and the T76a session
-  options), because `exec resume` rejects `--sandbox` and `--ask-for-approval` as options
-  of its own. A new thread is `exec --json --skip-git-repo-check -C <cwd> [-m <model>] --
+  access and MCP-disabling flags derived from a single `codex mcp list --json` probe on
+  restricted turns), because `exec resume` rejects `--sandbox` and `--ask-for-approval` as
+  options of its own. A new thread is `exec --json --skip-git-repo-check -C <cwd> [-m <model>] --
   <text>`; a resumed one is `exec resume <threadId> --json --skip-git-repo-check [-m
   <model>] -- <text>`, **without** `-C`, which `exec resume` does not accept. Every turn's
   process is spawned with `cwd` set to the session directory, so a resumed turn writes
@@ -386,11 +390,57 @@ export function createCodexAdapter(opts: CodexAdapterOptions): AgentAdapter
 
 ---
 
+## `claude-conversations.ts`
+
+```ts
+import type { SDKSessionInfo, SessionMessage } from '@anthropic-ai/claude-agent-sdk'
+import type { ClaudeConversation, ClaudeConversationHistory, ClaudeHolder, SessionRecord } from '@trident/protocol'
+
+export type ClaudeSdk = Pick<typeof import('@anthropic-ai/claude-agent-sdk'),
+  'listSessions' | 'getSessionMessages' | 'getSessionInfo' | 'renameSession'>
+export type ClaudeEnvironment = {
+  sdk: ClaudeSdk
+  configDir: string
+  desktopStoreDir: string | null
+  openUrl(url: string): Promise<boolean>
+  isAlive(pid: number): boolean
+}
+export type ClaudeHistoryMessage = Pick<SessionMessage, 'type' | 'uuid' | 'message'> & {
+  timestamp?: string | number
+  is_meta?: boolean
+  isCompactSummary?: boolean
+}
+
+export function defaultClaudeEnvironment(): ClaudeEnvironment
+export function isClaudeNativeId(id: string): boolean
+export function readClaudeHolders(env: ClaudeEnvironment): Promise<Map<string, ClaudeHolder[]>>
+export function readClaudeHolders(env: ClaudeEnvironment, nativeId: string): Promise<ClaudeHolder[]>
+export function readDesktopRecords(env: ClaudeEnvironment): Promise<Map<string, { listed: true; archived: boolean }> | null>
+export function projectOf(cwd: string | null): Promise<ClaudeConversation['project']>
+export function conversationTitle(info: Pick<SDKSessionInfo, 'customTitle' | 'summary'>): string
+export function describeClaudeConversations(env: ClaudeEnvironment, infos: readonly SDKSessionInfo[], sessions: readonly SessionRecord[]): Promise<ClaudeConversation[]>
+export function historyEvents(nativeId: string, messages: readonly ClaudeHistoryMessage[], limit?: number): Omit<ClaudeConversationHistory, 'conversation'>
+```
+
+The SDK reads the transcript. The holder registry uses `$CLAUDE_CONFIG_DIR/sessions`,
+falling back to `~/.claude/sessions`. The macOS desktop sidebar supplies the current and
+prior CLI IDs and archive state. An unavailable sidebar yields `desktop: null`.
+`describeClaudeConversations` takes the Claude agent's session records and returns the
+newest native conversations first. History keeps the last 400 SDK messages by default,
+including when one message contains several tool or text blocks. Each tool input has an
+8000-character budget across field names and string values, with at most 4000 characters
+per string. Deeper values (below depth 6) and exhausted budgets are marked with `…`.
+Tool output is plain text. Collection stops at 4000 characters, including line breaks
+between result blocks.
+
+---
+
 ## `registry.ts`
 
 ```ts
-import type { AgentDescriptor, AgentHealth, AgentId, ContentBlock, CreateSessionOptions, MessageFrom, SessionRecord, StoredEvent } from '@trident/protocol'
+import type { AgentDescriptor, AgentHealth, AgentId, ClaudeConversation, ClaudeConversationHistory, ClaudeDesktopOpen, ClaudeHolder, ContentBlock, CreateSessionOptions, ImageInput, MessageFrom, SessionRecord, StoredEvent } from '@trident/protocol'
 import type { AgentAdapter } from './adapter.js'
+import type { ClaudeEnvironment } from './claude-conversations.js'
 import type { EventBus } from './event-bus.js'
 import type { Logger } from './logger.js'
 import type { SessionStore } from './session-store.js'
@@ -402,6 +452,7 @@ export type HubOptions = {
   logger: Logger
   descriptors?: AgentDescriptor[]
   permissionPolicy?: 'ask' | 'allow' | 'deny'
+  claude?: Partial<ClaudeEnvironment> & { releaseWaitMs?: number; parkedPollMs?: number }
 }
 
 export interface Hub {
@@ -409,10 +460,19 @@ export interface Hub {
   adapter(agentId: AgentId): AgentAdapter
   health(agentId?: AgentId, signal?: AbortSignal): Promise<AgentHealth[]>
   createSession(agentId: AgentId, opts: CreateSessionOptions): Promise<SessionRecord>
+  claudeConversations(): Promise<ClaudeConversation[]>
+  claudeConversation(nativeId: string, opts?: { limit?: number }): Promise<ClaudeConversationHistory>
+  claudeHolders(nativeId: string): Promise<ClaudeHolder[]>  // registry read; first releases a shared session the hub still holds while idle
+  adoptClaudeConversation(nativeId: string, openedBy: string | null): Promise<SessionRecord>
+  openInClaudeDesktop(nativeId: string): Promise<ClaudeDesktopOpen>
+  shareWithClaudeDesktop(sessionId: string): Promise<{ session: SessionRecord } & ClaudeDesktopOpen>
+  parkPrompt(sessionId: string, text: string): Promise<SessionRecord>
+  unparkPrompt(sessionId: string): Promise<{ text: string | null }>
+  sendParkedPrompts(): Promise<void>
   /** Fire-and-forget: returns as soon as the turn is accepted. */
-  prompt(sessionId: string, text: string, opts?: { from?: MessageFrom }): Promise<{ promptId: string }>
+  prompt(sessionId: string, text: string, opts?: { from?: MessageFrom; images?: ImageInput[] }): Promise<{ promptId: string }>
   /** Waits for `turn.end`, returns the assistant reply. */
-  promptAndWait(sessionId: string, text: string, opts?: { timeoutMs?: number; signal?: AbortSignal; from?: MessageFrom }): Promise<{ promptId: string; reply: string; stopReason: string }>
+  promptAndWait(sessionId: string, text: string, opts?: { timeoutMs?: number; signal?: AbortSignal; from?: MessageFrom; images?: ImageInput[] }): Promise<{ promptId: string; reply: string; stopReason: string }>
   cancel(sessionId: string): Promise<void>
   closeSession(sessionId: string): Promise<void>
   setModel(sessionId: string, model: string): Promise<void>
@@ -427,6 +487,51 @@ export interface Hub {
 export function createHub(opts: HubOptions): Hub
 ```
 
+The owner can adopt a native Claude UUID or share an existing Trident session by its
+`ses_…` ID. Both operations set the hub-owned `claude:shared` tag and publish the
+native `externalId` in the same tag update. Task and lead sessions are ineligible.
+Adoption requires a transcript and validates the existing binding's stored directory
+before tagging or reopening it. New bindings use the transcript's validated directory.
+Opening a native UUID requires a transcript and hands off any open Claude binding through
+the same share operation. After release, a live holder blocks a desktop import unless the
+sidebar confirms the conversation is already listed. Sharing writes the Trident title
+for a confirmed new import. Both desktop actions return the resume URL and whether macOS
+accepted the open request.
+
+A shared prompt refuses any live holder before resuming. After resume it checks again
+before recording the user message. At that point an SDK (`sdk-*`) or unlabelled holder
+can belong to the resumed adapter. Any other holder causes release and a `conflict`.
+Close and delete wait for prompt admission on the same native ID.
+
+After every shared turn the hub gives the adapter 10 seconds to close and then waits up
+to 5 seconds for the previous holders to leave the registry. It logs any remaining PIDs.
+Each live registration blocks the next turn until it disappears. A failed or timed-out
+close emits an `adapter_failed` error before `turn.end` and preserves the turn's stop
+reason. A timed-out close stays tracked until ACP settles it. A subsequent holder read
+or turn can retry a failed release. Holder reads check for the hub's own idle hold inside
+the same per-conversation admission used by turns, sharing and adoption. A released
+session records model and effort selections for its next resume. A model must appear in
+the advertised or stored catalog when one is available.
+
+The owner can `POST /api/sessions/:id/park` with `{ text }` to park one message on an open
+`claude:shared` session. The hub requires non-blank text, preserves its whitespace, and
+returns the updated record. A new park replaces the previous draft. `DELETE` on the same
+route clears the draft and returns `{ text }`, with `null` when empty. Both methods require
+a `ses_<12 hex>` ID and report `session_busy` during admission of the parked turn.
+Changes to `parkedPrompt` are published in `session.updated`. Repeating the POST after
+delivery creates a new draft, even when the text is identical.
+
+The hub rebuilds its waiting set from the session store at startup. Its unreferenced
+timer calls `sendParkedPrompts()` every `claude.parkedPollMs` milliseconds (default 5000,
+0 disables the timer). Concurrent calls share a pass. For each idle shared session,
+the hub checks the draft under conversation admission, releases its idle hold, checks
+holders and starts a normal turn when free. Acceptance clears the draft before the adapter
+receives the message. A holder, `conflict` or `session_busy` leaves it waiting.
+Other refusals keep the text and store
+the refusal message in `parkedPrompt.error`. Closing stops a waiting draft with
+`会话已关闭，没有发出`. It remains available to unpark after closing or readoption.
+Deleting the session removes the draft along with its record.
+
 The hub owns the `externalId ⇄ sessionId` map: it subscribes to every adapter, rewrites
 `AdapterEvent` into `TridentEvent`, stores it (`store.appendEvent`) and publishes the
 stored form on the bus. Events with `externalId: null` become `log`/`error` events with
@@ -436,6 +541,16 @@ It also maintains session status: `running` between `turn.start` and `turn.end`,
 on an `error` event, `closed` after `closeSession`. `session()` throws
 `TridentError('session_not_found')`. `prompt` on a `running` session throws
 `TridentError('session_busy')`.
+
+Both prompt methods accept text, images, or both. The hub sends and persists the same
+ordered blocks: nonblank text first, then one image per input. An image carries
+`{ mimeType: string; data: string }` with raw base64 data. Before starting the turn,
+the hub checks the declared MIME type against the PNG/JPEG/WebP/GIF whitelist,
+the base64 encoding, the six-image limit and the 5 MB (5,000,000 bytes) decoded
+limit per image. Image file contents are outside this validation. Invalid input throws
+`TridentError('bad_request')` with a Chinese reason and a one-based image number
+where applicable. An image sent to a descriptor without `acceptsImages: true`
+throws `TridentError('not_supported')` identifying the employee in Chinese.
 
 `prompt` and `promptAndWait` attach `opts.from`, when supplied, to the stored user
 `message` event. When it is absent, omit the `from` field entirely, preserving the
@@ -475,11 +590,14 @@ import type { Logger } from './logger.js'
 
 export type OrchestratorOptions = { hub: Hub; store: SessionStore; bus: EventBus; logger: Logger }
 
+/** Who asked for the work; sessions it opens carry the matching `opened-by:` tag (architecture §Sessions). */
+export type OrchestrationOrigin = { openedBy?: string | null }
+
 export interface Orchestrator {
-  relay(req: RelayRequest, ctx?: { by?: TaskActor }): Promise<RelayResult>
-  broadcast(req: BroadcastRequest, ctx?: { by?: TaskActor }): Promise<BroadcastResult>
+  relay(req: RelayRequest, origin?: OrchestrationOrigin): Promise<RelayResult>
+  broadcast(req: BroadcastRequest, origin?: OrchestrationOrigin): Promise<BroadcastResult>
   savePipeline(spec: Omit<PipelineSpec, 'id' | 'createdAt'> & { id?: string }): PipelineSpec
-  runPipeline(pipelineId: string, vars: Record<string, string>, signal?: AbortSignal): Promise<PipelineRun>
+  runPipeline(pipelineId: string, vars: Record<string, string>, signal?: AbortSignal, origin?: OrchestrationOrigin): Promise<PipelineRun>
   getRun(runId: string): PipelineRun | null
   cancelRun(runId: string): void
   /** Abort every in-flight run and await its final persistence. */
@@ -489,10 +607,12 @@ export interface Orchestrator {
 export function createOrchestrator(opts: OrchestratorOptions): Orchestrator
 ```
 
-When `ctx` or `ctx.by` is absent, or `ctx.by === 'owner'`, relay and broadcast omit
-`from`, preserving the current behaviour byte for byte. Otherwise relay passes
-`{ actor: ctx.by, via: 'relay', sessionId: req.fromSessionId }` as the hub's `from`, and
-broadcast passes `{ actor: ctx.by, via: 'broadcast' }`.
+`origin.openedBy` is the opener the HTTP routes resolve from the caller (`owner`, or the
+calling agent's id); every session relay, broadcast or a pipeline run opens gets the matching
+`opened-by:` tag (architecture §Sessions, *Opener tag*). Without it the sessions carry no opener
+tag. Sender attribution (`MessageFrom`, described under the hub above) is specified but not
+wired in yet: neither the HTTP layer nor the orchestrator attaches `from`, so no message carries
+it today, whoever sent it.
 
 `relay` builds the prompt as:
 
@@ -602,7 +722,7 @@ export type DesktopRoom = { id: string; name: string; members: string[]; maxHops
 /** Tracks the message body, reply lineage, dispatch outcome and recipient acknowledgement. */
 export type DesktopMessage = {
   id: string; from: string; to: string; roomId: string; body: string; requestId: string
-  replyTo: string | null; hops: number; createdAt: number; updatedAt: number
+  replyTo: string | null; hops: number; createdAt: number; updatedAt: number; readAt?: number
   state: 'queued' | 'dispatching' | 'accepted' | 'handled' | 'uncertain' | 'failed'
   receipt: unknown
 }
@@ -621,6 +741,7 @@ export type DesktopTransport = {
   >
   probe(endpoint: DesktopEndpoint, signal?: AbortSignal): Promise<DesktopReadiness>
   deliver(endpoint: DesktopEndpoint, message: DesktopMessage, signal?: AbortSignal): Promise<{ state: 'accepted' | 'uncertain' | 'failed'; receipt: unknown }>
+  turnEndedSince?(endpoint: DesktopEndpoint, sinceMs: number, signal?: AbortSignal): Promise<boolean>
   acknowledge?(endpoint: DesktopEndpoint, message: DesktopMessage, signal?: AbortSignal): Promise<void>
   recover?(endpoint: DesktopEndpoint, message: DesktopMessage, signal?: AbortSignal): Promise<void>
 }
@@ -659,10 +780,16 @@ export type DesktopStore = {
   pauseEndpoint(id: string, paused: boolean): DesktopEndpoint
   pauseRoom(id: string, paused: boolean): DesktopRoom
   send(from: string, input: DesktopSend): DesktopMessage
-  /** Returns an unhandled prefix; defaults to 2 envelope bytes and UTF-8 record lengths. */
-  inboxBatch(id: string, emptyBytes?: number, recordBytes?: (record: string) => number): { messages: DesktopMessage[]; more: boolean }
+  /** Limits the unhandled prefix by count and encoded bytes. hideRead excludes records with a readAt before paging. */
+  inboxBatch(id: string, emptyBytes?: number, recordBytes?: (record: string) => number, hideRead?: boolean): { messages: DesktopMessage[]; more: boolean }
   /** Returns inboxBatch(id).messages for array-based callers. */
   inbox(id: string): DesktopMessage[]
+  /** Stamps still-unhandled Claude mail from a completed page with its first response-finish time in milliseconds. */
+  markInboxRead(id: string, ids: string[], readAt: number): void
+  /** Lists accepted Claude messages with a durable readAt awaiting a later Stop. */
+  awaitingTurnEnd(): DesktopMessage[]
+  /** Marks a still-eligible message handled and queues native cleanup after the caller verifies the Stop. */
+  handleAfterTurn(id: string): boolean
   ack(id: string, ids: string[]): void
   /** Message IDs whose native mailbox cleanup has not yet succeeded. */
   pendingNativeAckIds(): string[]
@@ -679,6 +806,10 @@ export function createDesktopStore(dataDir: string, onDutyChange?: () => void): 
 /** The messenger factory's return type includes native readiness, delivery and shutdown. */
 export type DesktopMessenger = {
   store: DesktopStore
+  /** Returns a recipient page. Call onFinish only after successfully writing the whole response. */
+  readInbox(id: string, emptyBytes?: number, recordBytes?: (record: string) => number): {
+    messages: DesktopMessage[]; more: boolean; onFinish: (() => void) | undefined
+  }
   /** Publishes both binding files before commit; needs repoRoot; returns the endpoint, key and path. */
   enroll(input: Parameters<DesktopStore['enroll']>[0], baseUrl: string): {
     endpoint: DesktopEndpoint
@@ -725,7 +856,7 @@ import type { DesktopEndpoint, DesktopMessage, DesktopReadiness, DesktopTranspor
 
 /** Local native clients are configurable for hermetic process-level tests. */
 export type NativeDesktopOptions = {
-  dataDir: string; repoRoot: string; legacyRoot?: string; python?: string; node?: string
+  dataDir: string; repoRoot: string; python?: string; node?: string
   codexCommand?: string; codexRoot?: string; openCommand?: string; antigravityRoot?: string
   projectsRoot?: string; gitCommand?: string
 }
@@ -1208,6 +1339,15 @@ resolved where, when its final check fails.
 
 ---
 
+## `sandbox-policy.ts`
+
+```ts
+/** Absolute credential and agent-state paths denied to both gate commands and Antigravity. */
+export function sandboxDeniedDirectories(home?: string): string[]
+```
+
+Defaults to `os.homedir()`. Each call returns a fresh list in the order given in §6.6.
+
 ## `gate.ts` (T75)
 
 ```ts
@@ -1235,7 +1375,7 @@ export type GateRunOptions = {
 /** Runs every check of §6.6. A failing check is a finding, never a throw; aborting throws `cancelled`. */
 export function runGate(opts: GateRunOptions): Promise<GateResult>
 
-/** `codex sandbox` with the worker's policy (§6.6) in front of `argv`. */
+/** Selects the trident_gate profile and restores the allowlisted environment before argv (§6.6). */
 export function codexSandboxArgv(argv: readonly string[]): string[]
 
 /** Re-exported from `glob.ts`. */
@@ -1246,6 +1386,11 @@ export function checkRules(files: readonly { path: string; text: string }[], spe
 /** Findings for one finished command: parsed errors, or the output tail when none parse. */
 export function commandFindings(commandId: string, output: string, exitCode: number | null, timedOut: boolean, errorPattern?: string): GateFinding[]
 ```
+
+The default launcher prepares a private `CODEX_HOME` containing the `trident_gate`
+profile for each command and removes it when the process finishes or is cancelled.
+`codexSandboxArgv` builds the argv for that profile. All gate spawns use the environment
+allowlist in §6.6, including custom sandbox wrappers and `sandbox: false` commands.
 
 Rules skip deleted and binary files. Command output is captured whole into the log file;
 `outputTail` is its last 40 lines, at most 8 KiB. A command runs sandboxed unless it sets
@@ -1269,16 +1414,25 @@ export type SessionResume = { access: SessionAccess; hubTools: boolean; leadTask
 `resumeSession(externalId, cwd, resume?: SessionResume)` re-applies them and continues from
 `resumeId` when the runtime needs one.
 
-- **Codex**: `codexExecArgs` takes `access?`, `hubTools?`, `leadTaskId?` and `tridentRegistered?`;
-  `read-only` replaces `--sandbox workspace-write` with `--sandbox read-only`, and
-  `hubTools: false` adds `-c mcp_servers.trident.enabled=false` among the global flags before
-  `exec` — **only when `tridentRegistered`**. Measured: Codex refuses to start ("failed to
-  load bootstrap configuration") when that key names a server that is not registered.
-  `prompt` finds out with `codex mcp get trident` (exit 0 registered, 1 not; about 40 ms)
-  before each turn that needs it, and keeps `codexExecArgs` itself free of processes. Only a
-  clean exit 1 counts as "not registered": a timeout, any other exit code or a probe that
-  cannot run counts as registered, so the worst case is a turn that fails to start — never a
-  worker that keeps the bridge. When
+- **Codex**: `codexExecArgs` takes `access?`, `hubTools?`, `leadTaskId?` and
+  `registeredMcpServers?`. `read-only` replaces `--sandbox workspace-write` with
+  `--sandbox read-only`. Because MCP server subprocesses run outside Codex's local sandbox,
+  every restricted turn (`access === 'read-only'`, `hubTools === false`, or `leadTaskId`)
+  probes `codex mcp list --json` once (30 s timeout, `mcpProbeTimeoutMs` override) in the
+  turn runtime to obtain `registeredMcpServers` while keeping `codexExecArgs` pure and free
+  of processes. A direct caller building a restricted turn must pass the list: omitting it
+  throws `not_supported`, while `[]` means the probe confirmed no servers (a lead still needs
+  an enabled `trident` in it). `codexExecArgs` adds `-c mcp_servers.<name>.enabled=false` among the global
+  flags before `exec` for every listed server except `trident`: `trident` is disabled only
+  when `hubTools === false`, kept when `access === 'read-only'` and `hubTools` is not
+  `false`, and kept with lead env and tool-approval overrides when `leadTaskId` is set.
+  Measured: Codex refuses to start ("failed to load bootstrap configuration") when that key
+  names an unregistered server, so only servers returned by the probe are disabled. Any
+  non-`trident` server whose name is not a TOML bare key (`^[A-Za-z0-9_-]+$`) throws
+  `TridentError('not_supported', …)` asking the user to rename it, and any probe failure
+  (timeout, non-zero exit, invalid or malformed JSON) fails closed with `not_supported`
+  before spawning `codex exec`. Ordinary (unrestricted) turns do not probe and add no
+  `mcp_servers.*` flags. When
   `thread.started` gives it the thread id, the adapter emits
   `{ kind: 'session.updated', patch: { resumeId: threadId } }`. `resumeSession` takes the
   thread id from `resume.resumeId` — **not** from `externalId`, which is only its local key;
@@ -1308,17 +1462,19 @@ export type CodexTurnOptions = {
   access?: SessionAccess
   hubTools?: boolean
   leadTaskId?: string | null
-  tridentRegistered?: boolean
+  registeredMcpServers?: readonly string[]
 }
 export function codexExecArgs(turn: CodexTurnOptions): string[]
 ```
 
-Codex adds `-c mcp_servers.trident.env.TRIDENT_LEAD_TASK="<id>"` before `exec`.
-**codex-cli 0.162.1 measured:** the nested key merges with the registered env, retaining
-TRIDENT_CALLER and TRIDENT_URL. Unlike the `hubTools: false` absent-registration case, a
-lead requires a successful probe proving an enabled registration; absent, disabled or
-failed/ambiguous probe throws before any model call (`agent_error` on the task).
-`leadTaskId` with `hubTools: false` is `bad_request`.
+Codex adds `-c mcp_servers.trident.env.TRIDENT_LEAD_TASK="<id>"` and the seven lead tool
+`approval_mode="approve"` overrides before `exec`, while disabling every other server in
+`registeredMcpServers`. **codex-cli 0.162.1 measured:** the nested key merges with the
+registered env, retaining TRIDENT_CALLER and TRIDENT_URL. A lead requires the single
+`codex mcp list --json` probe to prove that `trident` is registered and enabled without
+`disabled_reason` (`codexExecArgs` also throws `not_supported` when `'trident'` is absent
+from `registeredMcpServers`); absent, disabled or failed/ambiguous probe throws before any
+model call (`agent_error` on the task). `leadTaskId` with `hubTools: false` is `bad_request`.
 
 ACP constructs exactly one restricted `trident` mcpServers entry and reapplies it for both
 new/resumed sessions. It must prove user/project same-name registrations are disabled or

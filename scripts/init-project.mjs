@@ -11,6 +11,7 @@ import {
   parseOrg,
   runGate,
 } from '../packages/core/dist/index.js'
+import { confirmAntigravityRisk, RISK_FLAG } from './antigravity-risk.mjs'
 import { publicOrg } from './export-public.mjs'
 
 const ORG_FILE = 'trident.org.json'
@@ -19,7 +20,7 @@ const TRIDENT_COMMENT = '# Trident'
 const COMMAND_TIMEOUT_MS = 900_000
 const KNOWN_AGENTS = ['claude', 'codex', 'agy']
 const WORKTREE_SETUP = fileURLToPath(new URL('./worktree-setup.mjs', import.meta.url))
-const USAGE = '用法：node scripts/init-project.mjs <项目目录> [--dry-run] [--force] [--no-check]'
+const USAGE = '用法：node scripts/init-project.mjs <项目目录> [--dry-run] [--force] [--no-check] [--full] [--i-understand-antigravity-risk]'
 
 const SOURCE_PATTERNS = {
   node: ['**/*.js', '**/*.jsx', '**/*.mjs', '**/*.cjs', '**/*.ts', '**/*.tsx', '**/*.mts', '**/*.cts'],
@@ -290,7 +291,7 @@ export async function detectProject(project, options = {}) {
 /** Builds the organisation document from a project detection result. */
 export function createOrgSpec(detection, options = {}) {
   const setupScript = options.setupScript ?? WORKTREE_SETUP
-  return publicOrg({
+  const org = {
     version: 1,
     members: MEMBERS,
     project: {
@@ -319,7 +320,8 @@ export function createOrgSpec(detection, options = {}) {
         commands: detection.commands,
       },
     },
-  })
+  }
+  return options.full ? org : publicOrg(org)
 }
 
 const normaliseIgnore = (line) => {
@@ -504,13 +506,22 @@ async function applyProjectInit(options, dependencies = {}) {
   }
 
   const detection = await detectProject(project, { files, signal })
-  const org = createOrgSpec(detection, { setupScript: dependencies.setupScript })
+  const org = createOrgSpec(detection, { setupScript: dependencies.setupScript, full: options.full })
   const orgText = `${JSON.stringify(org, null, 2)}\n`
   const validation = validateOrg(orgText, KNOWN_AGENTS)
   if (validation.org === null || validation.problems.length > 0) {
     throw new TridentError('internal', `生成的 ${ORG_FILE} 没有通过校验：${validation.problems.join('；')}`)
   }
 
+  if (options.full && !options.dryRun) {
+    await confirmAntigravityRisk({
+      home: dependencies.home,
+      acknowledged: options.acknowledged,
+      input: dependencies.input,
+      print,
+      signal,
+    })
+  }
   const gitignoreExists = await exists(files, gitignorePath)
   const existingGitignore = gitignoreExists ? await readText(files, gitignorePath, signal) : ''
   const gitignoreAdditions = calculateGitignoreLines(existingGitignore, detection.ignoredDirectories)
@@ -534,7 +545,14 @@ async function applyProjectInit(options, dependencies = {}) {
     print(`${GITIGNORE_FILE} 要追加的行：`)
     print(gitignoreAdditions.length === 0 ? '（无）' : gitignoreAdditions.join('\n'))
   } else {
-    await files.writeFile(orgPath, orgText, { encoding: 'utf8', signal })
+    try {
+      await files.writeFile(orgPath, orgText, { encoding: 'utf8', signal, flag: options.force ? 'w' : 'wx' })
+    } catch (error) {
+      if (!options.force && error.code === 'EEXIST') {
+        throw new TridentError('conflict', `${ORG_FILE} 已存在；如果确定要覆盖，请加 --force。`)
+      }
+      throw error
+    }
     if (!gitignoreExists || gitignoreAdditions.length > 0) {
       await files.writeFile(gitignorePath, gitignoreText, { encoding: 'utf8', signal })
     }
@@ -575,20 +593,27 @@ export async function initProject(options, dependencies = {}) {
 
 /** Parses the project-init command line without touching the filesystem. */
 export function parseCliArgs(argv) {
-  if (argv.length === 0 || argv[0].startsWith('--')) {
+  const full = argv.includes('--full')
+  const args = argv.filter((arg) => arg !== '--full' && arg !== RISK_FLAG)
+  if (argv.length - args.length > Number(full) + Number(argv.includes(RISK_FLAG)) ||
+      (argv.includes(RISK_FLAG) && !full)) {
+    throw new TridentError('bad_request', '风险确认参数只能与 --full 一起使用，且参数不可重复。', { usage: true })
+  }
+  if ((!full && args.length === 0) || (!full && args[0].startsWith('--'))) {
     throw new TridentError('bad_request', '请指定项目目录。', { usage: true })
   }
-  const projectDir = argv[0]
+  const hasProjectDir = args.length > 0 && !args[0].startsWith('--')
+  const projectDir = hasProjectDir ? args[0] : '.'
   let dryRun = false
   let force = false
   let noCheck = false
-  for (const arg of argv.slice(1)) {
+  for (const arg of args.slice(hasProjectDir ? 1 : 0)) {
     if (arg === '--dry-run' && !dryRun) dryRun = true
     else if (arg === '--force' && !force) force = true
     else if (arg === '--no-check' && !noCheck) noCheck = true
     else throw new TridentError('bad_request', `不认识参数：${arg}`, { usage: true })
   }
-  return { projectDir, dryRun, force, noCheck }
+  return { projectDir, dryRun, force, noCheck, ...(full ? { full, acknowledged: argv.includes(RISK_FLAG) } : {}) }
 }
 
 /** Runs the project-init CLI and returns its process exit code. */

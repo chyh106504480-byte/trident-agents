@@ -2,8 +2,8 @@ import { readFile, realpath } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { userInfo } from 'node:os'
 import { extname, resolve, sep } from 'node:path'
-import { normalizeSessionTags, normalizeSessionTitle } from '@trident/core'
-import type { TridentCore, CodexctlCommand } from '@trident/core'
+import { OPENED_BY_PREFIX, isClaudeNativeId, normalizeSessionTags, normalizeSessionTitle, withOpener } from '@trident/core'
+import type { TridentCore, CodexctlCommand, OrchestrationOrigin } from '@trident/core'
 import {
   ERROR_HTTP_STATUS,
   PROTOCOL_VERSION,
@@ -11,7 +11,10 @@ import {
 } from '@trident/protocol'
 import type {
   BroadcastRequest,
+  Caller,
   ContentBlock,
+  ImageInput,
+  MessageFrom,
   PipelineSpec,
   RelayRequest,
   SessionRecord,
@@ -24,6 +27,9 @@ import { handleTaskRoute } from './tasks-http.js'
 import { handleDesktopRoute } from './desktop-http.js'
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024
+/** Six 5 MB base64 images (about 40 MB) plus room for prompt text and JSON framing. */
+export const MAX_PROMPT_BODY_BYTES = 44 * 1024 * 1024
+const PROMPT_BODY_TOO_LARGE_MESSAGE = '请求体过大（超过 44 MB 上限），每条消息最多添加 6 张不超过 5 MB 的图片。'
 const LOCAL_ORIGIN = /^http:\/\/(?:127\.0\.0\.1|localhost):\d+$/
 const CODEXCTL_COMMANDS = new Set<CodexctlCommand>([
   'list',
@@ -397,17 +403,69 @@ export const decodePathPart = (value: string): string => {
   }
 }
 
+const tridentSessionId = (value: string): string => {
+  const id = decodePathPart(value)
+  if (!/^ses_[0-9a-f]{12}$/u.test(id)) throw badRequest('无效的 Trident 会话 ID。')
+  return id
+}
+
+const ignoreStreamError = (): void => {}
+
+const drainPromptRejectedBody = (req: IncomingMessage, maxBytes: number): void => {
+  if (req.listenerCount('error') === 0) req.on('error', ignoreStreamError)
+  const socket = req.socket as { destroy?: () => void } | undefined
+  if (typeof socket?.destroy === 'function') {
+    let drained = 0
+    const maxDrain = maxBytes + 4 * 1024 * 1024
+    const idleTimer = setTimeout(() => {
+      if (!req.complete) req.destroy()
+    }, 250)
+    idleTimer.unref?.()
+    const stopTracking = (): void => {
+      clearTimeout(idleTimer)
+      req.removeListener('data', onDrainChunk)
+      req.removeListener('end', stopTracking)
+      req.removeListener('close', stopTracking)
+    }
+    function onDrainChunk(chunk: Buffer | string): void {
+      drained += Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(chunk)
+      idleTimer.refresh?.()
+      if (drained > maxDrain) {
+        stopTracking()
+        req.destroy()
+      }
+    }
+    req.on('data', onDrainChunk)
+    req.once('end', stopTracking)
+    req.once('close', stopTracking)
+  }
+  req.resume()
+}
+
 /** Reads one bounded JSON request body while respecting request cancellation. */
 export const readJsonBody = (
   req: IncomingMessage,
   signal: AbortSignal,
-  opts: { requireJsonContentType?: boolean; allowEmpty?: boolean } = {},
+  opts: {
+    requireJsonContentType?: boolean
+    allowEmpty?: boolean
+    maxBytes?: number
+    closeOnTooLarge?: boolean
+  } = {},
 ): Promise<BodyReadResult> => new Promise((resolveBody, rejectBody) => {
   const requireJsonContentType = opts.requireJsonContentType ?? true
   const allowEmpty = opts.allowEmpty ?? true
+  const maxBytes = opts.maxBytes ?? MAX_BODY_BYTES
+  const onTooLarge = (): void => {
+    if (opts.closeOnTooLarge) {
+      drainPromptRejectedBody(req, maxBytes)
+    } else {
+      req.resume()
+    }
+  }
   const declaredLength = Number(req.headers['content-length'])
-  if (Number.isFinite(declaredLength) && declaredLength > MAX_BODY_BYTES) {
-    req.resume()
+  if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+    onTooLarge()
     resolveBody({ tooLarge: true })
     return
   }
@@ -441,9 +499,10 @@ export const readJsonBody = (
   function onData(chunk: Buffer | string): void {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
     bytes += buffer.length
-    if (bytes > MAX_BODY_BYTES) {
-      req.resume()
+    if (bytes > maxBytes) {
+      chunks.length = 0
       finish({ tooLarge: true })
+      onTooLarge()
       return
     }
     chunks.push(buffer)
@@ -503,15 +562,45 @@ export const bodyObject = async (
   req: IncomingMessage,
   res: ServerResponse,
   signal: AbortSignal,
+  opts: { maxBytes?: number; tooLargeMessage?: string; closeOnTooLarge?: boolean } = {},
 ): Promise<Record<string, unknown> | null> => {
-  const result = await readJsonBody(req, signal)
+  const result = await readJsonBody(req, signal, {
+    maxBytes: opts.maxBytes,
+    closeOnTooLarge: opts.closeOnTooLarge,
+  })
   if (result.tooLarge) {
+    if (opts.closeOnTooLarge && !res.headersSent) {
+      res.setHeader('Connection', 'close')
+    }
     sendJson(res, 413, {
-      error: { code: 'bad_request', message: 'request body exceeds 4 MiB' },
+      error: {
+        code: 'bad_request',
+        message: opts.tooLargeMessage ?? 'request body exceeds 4 MiB',
+      },
     })
     return null
   }
   return asObject(result.value)
+}
+
+/**
+ * Accepts only loopback Host headers matching this socket's port, stopping DNS
+ * rebinding before any token-bearing page, CORS header or WS upgrade can run.
+ */
+export const isAllowedHost = (req: IncomingMessage): boolean => {
+  const port = req.socket?.localPort
+  if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) {
+    return false
+  }
+  const distinct = req.headersDistinct?.host
+  if (distinct !== undefined && distinct.length !== 1) return false
+  const host = req.headers.host
+  if (typeof host !== 'string') return false
+  const match = /^(localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::(\d+))?$/u.exec(host.toLowerCase())
+  if (match === null) return false
+  // A browser drops the port from Host on port 80; any other port must be spelled out.
+  // IP literals are safe against DNS rebinding, whose Host is always the attacker's name.
+  return match[2] === undefined ? port === 80 : Number(match[2]) === port
 }
 
 const applyCors = (req: IncomingMessage, res: ServerResponse): boolean => {
@@ -667,13 +756,22 @@ const serveStatic = async (
   res.end(content)
 }
 
+/** Who the hub records as opening sessions for this caller; guests cannot open any. */
+const originOf = (caller: Caller): OrchestrationOrigin => {
+  if (caller.kind === 'owner') return { openedBy: 'owner' }
+  const agentId = caller.kind === 'agent' ? caller.agentId.trim() : ''
+  // Reserved names are guests by the caller rules; an agent can never be recorded as the owner.
+  return { openedBy: agentId === '' || agentId === 'owner' || agentId === 'unregistered' ? null : agentId }
+}
+
 const backgroundPipeline = async (
   deps: HttpDeps,
   pipelineId: string,
   vars: Record<string, string>,
+  origin?: OrchestrationOrigin,
 ): Promise<string> => {
   const existing = new Set(deps.core.store.listRuns(pipelineId).map((run) => run.id))
-  const running = deps.core.orchestrator.runPipeline(pipelineId, vars)
+  const running = deps.core.orchestrator.runPipeline(pipelineId, vars, undefined, origin)
   let started = deps.core.store.listRuns(pipelineId).find((run) => !existing.has(run.id))
 
   if (started === undefined) {
@@ -713,22 +811,30 @@ export function createHttpHandler(
     res.once('close', onClosed)
 
     try {
-      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
-      const method = req.method ?? 'GET'
-      const corsAllowed = applyCors(req, res)
-
-      if (method === 'OPTIONS') {
-        if (req.headers.origin !== undefined && !corsAllowed) {
-          sendJson(res, 403, {
-            error: { code: 'bad_request', message: 'origin not allowed' },
-          })
-        } else {
-          sendEmpty(res, 204)
-        }
+      if (!isAllowedHost(req)) {
+        sendJson(res, 421, {
+          error: { code: 'bad_request', message: 'host not allowed' },
+        })
         return
       }
 
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+      const method = req.method ?? 'GET'
+
       if (url.pathname.startsWith('/api/')) {
+        // Only `/api/` may grant cross-origin reads to local ports; `GET /` and
+        // the SPA fallback inline the bearer token into HTML and must stay isolated.
+        const corsAllowed = applyCors(req, res)
+        if (method === 'OPTIONS') {
+          if (req.headers.origin !== undefined && !corsAllowed) {
+            sendJson(res, 403, {
+              error: { code: 'bad_request', message: 'origin not allowed' },
+            })
+          } else {
+            sendEmpty(res, 204)
+          }
+          return
+        }
         if (url.pathname.startsWith('/api/desktop/')) {
           const owner = isAuthorised(req, url, deps.token) && (await authority.caller(req)).kind === 'owner'
           await handleDesktopRoute({ req, res, url, messenger: deps.core.desktop, owner, signal: controller.signal,
@@ -817,6 +923,52 @@ export function createHttpHandler(
           return
         }
 
+        if (method === 'GET' && url.pathname === '/api/claude/conversations') {
+          authority.requireOwner(caller, '查看 Claude 对话')
+          sendJson(res, 200, await deps.core.hub.claudeConversations())
+          return
+        }
+
+        const conversation = url.pathname.match(/^\/api\/claude\/conversations\/([^/]+)(?:\/(adopt|open|holders))?$/)
+        if (conversation && (conversation[2] && conversation[2] !== 'holders' ? method === 'POST' : method === 'GET')) {
+          authority.requireOwner(caller, '访问 Claude 对话')
+          const nativeId = decodePathPart(conversation[1])
+          if (!isClaudeNativeId(nativeId)) throw badRequest('Claude 对话 ID 必须是 UUID。')
+          if (conversation[2] === 'adopt') {
+            sendJson(res, 200, await deps.core.hub.adoptClaudeConversation(nativeId, originOf(caller).openedBy ?? null))
+          } else if (conversation[2] === 'open') {
+            sendJson(res, 200, await deps.core.hub.openInClaudeDesktop(nativeId))
+          } else if (conversation[2] === 'holders') {
+            sendJson(res, 200, await deps.core.hub.claudeHolders(nativeId))
+          } else {
+            sendJson(res, 200, await deps.core.hub.claudeConversation(nativeId, { limit: queryInteger(url, 'limit', 1) }))
+          }
+          return
+        }
+
+        const sessionShare = url.pathname.match(/^\/api\/sessions\/([^/]+)\/share$/)
+        if (method === 'POST' && sessionShare) {
+          authority.requireOwner(caller, '把 Claude 会话交给桌面版')
+          sendJson(res, 200, await deps.core.hub.shareWithClaudeDesktop(tridentSessionId(sessionShare[1])))
+          return
+        }
+
+        const sessionPark = url.pathname.match(/^\/api\/sessions\/([^/]+)\/park$/)
+        if (sessionPark && (method === 'POST' || method === 'DELETE')) {
+          authority.requireOwner(caller, '管理共享 Claude 会话的暂存消息')
+          const sessionId = tridentSessionId(sessionPark[1])
+          if (method === 'DELETE') {
+            sendJson(res, 200, await deps.core.hub.unparkPrompt(sessionId))
+          } else {
+            const body = await bodyObject(req, res, controller.signal)
+            if (body === null) return
+            const text = requiredString(body, 'text')
+            if (!text.trim()) throw badRequest('暂存消息不能为空。')
+            sendJson(res, 200, await deps.core.hub.parkPrompt(sessionId, text))
+          }
+          return
+        }
+
         if (method === 'GET' && url.pathname === '/api/sessions') {
           const agentId = url.searchParams.get('agentId')
             ?? url.searchParams.get('agent')
@@ -855,7 +1007,8 @@ export function createHttpHandler(
               model: model as string | null | undefined,
               effort: effort as string | null | undefined,
               title,
-              tags,
+              // The caller's own tags meet the usual limits; the opener is added on top.
+              tags: normalizeSessionTags(withOpener(tags, originOf(caller).openedBy ?? null)),
             },
             controller.signal,
           )
@@ -901,22 +1054,41 @@ export function createHttpHandler(
 
         const sessionPrompt = url.pathname.match(/^\/api\/sessions\/([^/]+)\/prompt$/)
         if (method === 'POST' && sessionPrompt) {
-          const body = await bodyObject(req, res, controller.signal)
+          const body = await bodyObject(req, res, controller.signal, {
+            maxBytes: MAX_PROMPT_BODY_BYTES,
+            tooLargeMessage: PROMPT_BODY_TOO_LARGE_MESSAGE,
+            closeOnTooLarge: true,
+          })
           if (body === null) return
           const sessionId = decodePathPart(sessionPrompt[1])
           const text = requiredString(body, 'text')
+          const hasImages = Object.hasOwn(body, 'images')
+          const images = body.images as ImageInput[] | undefined
           const wait = optionalBoolean(body, 'wait') ?? false
           const timeoutMs = wait ? optionalNumber(body, 'timeoutMs') : undefined
           const session = deps.core.store.getSession(sessionId)
           if (session !== null) await authority.requireDirect(caller, [session.agentId])
+          const from: MessageFrom | undefined = caller.kind === 'agent'
+            ? { actor: caller.agentId, via: 'prompt' }
+            : undefined
           if (wait) {
             const completed = await deps.core.hub.promptAndWait(sessionId, text, {
               timeoutMs,
               signal: controller.signal,
+              ...(from === undefined ? {} : { from }),
+              ...(hasImages ? { images } : {}),
             })
             sendJson(res, 200, completed)
           } else {
-            const accepted = await deps.core.hub.prompt(sessionId, text)
+            const promptOpts = from !== undefined || hasImages
+              ? {
+                  ...(from === undefined ? {} : { from }),
+                  ...(hasImages ? { images } : {}),
+                }
+              : undefined
+            const accepted = promptOpts === undefined
+              ? await deps.core.hub.prompt(sessionId, text)
+              : await deps.core.hub.prompt(sessionId, text, promptOpts)
             sendJson(res, 202, accepted)
           }
           return
@@ -1007,8 +1179,12 @@ export function createHttpHandler(
             throw badRequest('PATCH requires title or tags')
           }
           const normalizedTitle = title === undefined ? undefined : normalizeSessionTitle(title)
-          const normalizedTags = tags === undefined ? undefined : normalizeSessionTags(tags)
           const session = deps.core.store.getSession(sessionId)
+          // The opener is the hub's own record of who started the session: a tag edit can neither change nor drop it.
+          const openerTags = session?.tags.filter((tag) => tag.startsWith(OPENED_BY_PREFIX)) ?? []
+          const normalizedTags = tags === undefined
+            ? undefined
+            : normalizeSessionTags([...withOpener(tags, null), ...openerTags])
           if (session !== null) await authority.requireManage(caller, session.agentId)
           if (normalizedTitle !== undefined) {
             await deps.core.hub.renameSession(sessionId, normalizedTitle)
@@ -1046,7 +1222,7 @@ export function createHttpHandler(
               await authority.requireDirect(caller, [relay.toAgentId])
             }
           }
-          sendJson(res, 200, await deps.core.orchestrator.relay(relay))
+          sendJson(res, 200, await deps.core.orchestrator.relay(relay, originOf(caller)))
           return
         }
 
@@ -1061,7 +1237,7 @@ export function createHttpHandler(
             ...(models === undefined ? {} : { models }),
           } as BroadcastRequest
           await authority.requireDirect(caller, agentIds)
-          sendJson(res, 200, await deps.core.orchestrator.broadcast(broadcast))
+          sendJson(res, 200, await deps.core.orchestrator.broadcast(broadcast, originOf(caller)))
           return
         }
 
@@ -1104,6 +1280,7 @@ export function createHttpHandler(
             deps,
             pipelineId,
             vars,
+            originOf(caller),
           )
           sendJson(res, 202, { runId })
           return
@@ -1159,6 +1336,11 @@ export function createHttpHandler(
         sendJson(res, 404, {
           error: { code: 'bad_request', message: 'no such route' },
         })
+        return
+      }
+
+      if (method === 'OPTIONS') {
+        sendEmpty(res, 204)
         return
       }
 

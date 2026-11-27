@@ -30,7 +30,7 @@ const BROAD_HOME_FOLDERS = ['Desktop', 'Documents', 'Downloads', 'Movies', 'Musi
 /** Under home: credentials, agent and tool configuration, application data. */
 const PROTECTED_HOME_DIRS = [
   '.ssh', '.gnupg', '.aws', '.azure', '.kube', '.docker', '.config', '.local',
-  '.codex', '.claude', '.dsh', '.trident', 'Library',
+  '.codex', '.claude', '.gemini', '.dsh', '.trident', 'Library',
 ]
 
 /**

@@ -10,9 +10,9 @@ Trident 可登记 Codex Desktop、Claude Code Desktop、Antigravity App 的原�
 
 stdio 桥通过 `GET /api/desktop/self` 确认端点身份。该接口仅接受端点凭据，返回对应的 `id`、`surface`、`nativeId` 和 `cwd`。桥核对绑定的端点 ID，在进程内缓存确认结果。首次确认时若 hub 不可达，本次调用会被拒绝，下次调用会重试。Claude 的每次工具调用都要读取 Hook 的活动记录，核对最近的 Claude 祖先进程；会话结束后，旧记录不能放行。
 
-**实验功能：** Claude Code Desktop 原会话接续依赖 Python 3 和「对话配对」工具的运行时（默认在 `~/Documents/Codex/dialogue-pairing/runtime/` 下的 `peer_wake.py` 和 `peer_bridge.py`），Trident 目前不带这两个模块。缺任何一项时，`prepare-claude` 会在写任何配置之前列出缺项并退出，Codex 和 Antigravity 的原会话互联不受影响。
+Claude 监听器随 Trident 提供，需要 Python 3.9+。可在 `prepare-claude` 后加 `--python <绝对路径>`，也可设置 `TRIDENT_PYTHON`，命令行选项优先。指定的解释器必须可用。未指定时依次检查 `~/.local/bin/python3`、`/opt/homebrew/bin/python3`、`/usr/local/bin/python3`、`/Library/Developer/CommandLineTools/usr/bin/python3`、`/Applications/Xcode.app/Contents/Developer/usr/bin/python3`，选用首个版本合格的解释器。安装程序排除 `/usr/bin/python3`，以免触发 macOS 安装弹窗。依赖检查在写配置前完成。
 
-Claude 另运行 `node scripts/desktop-chat.mjs --binding <文件> prepare-claude` 安装只匹配原会话 ID 的 asyncRewake Hook，保留项目原有设置和 Hooks。同目录里的其他 Claude 会话也能看到这些 MCP 工具，但调用会被拒绝。客户端必须信任工作区；在原会话运行一次准备回合后，监听才能挂载。退出客户端、监听超时或客户端重启后的恢复由下文的真实生命周期 Hook 和消息驱动维护流程处理；操作系统/GUI 不可用时会如实记录阻碍。默认复用 `~/Documents/Codex/dialogue-pairing` 的监听实现，不迁移或修改它原来的配对。
+Claude 另运行 `node scripts/desktop-chat.mjs --binding <文件> prepare-claude` 安装只匹配原会话 ID 的 asyncRewake Hook，保留项目原有设置和 Hooks。同目录里的其他 Claude 会话也能看到这些 MCP 工具，但调用会被拒绝。客户端必须信任工作区；在原会话运行一次准备回合后，监听才能挂载。退出客户端、监听超时或客户端重启后的恢复由下文的真实生命周期 Hook 和消息驱动维护流程处理；操作系统/GUI 不可用时会如实记录阻碍。已登记端点重新运行一次 `prepare-claude`，即可替换该会话的旧 Hook 并沿用现有邮箱和游标。
 
 在 Trident 左侧「原聊天互联」可检查已登记的聊天，选择成员组成协作组，并暂停或恢复端点及协作组。首次登记由接入 agent 完成，无需用户手工查找 ID。
 
@@ -33,7 +33,7 @@ tsk_b 更新测试｜需要决定（审查轮数用完）｜已等 14 分钟
 请用 trident_task_report 查看任务报告。
 ```
 
-顶层任务进入「待验收」或「需要决定」满 10 分钟，且当前无人调用 wait 等它时，hub 才发通知。同一项目当轮到期的任务合并发送。同一次决定每隔 2 小时可再提醒，合计最多 3 次，每项目每个本地日最多 12 条。会话忙碌或离线时，消息留在队列里。收到后按任务 ID 查报告，处理后照常 ACK。决策通知不接受回复。
+顶层任务进入「待验收」或「需要决定」满 10 分钟，且当前无人调用 wait 等它时，hub 才发通知。同一项目当轮到期的任务合并发送。同一次决定每隔 2 小时可再提醒，合计最多 3 次，每项目每个本地日最多 12 条。会话忙碌或离线时，消息留在队列里。收到后按任务 ID 查报告，读过且已投递（`accepted`）的通知在本轮结束后自动记为已处理。决策通知不接受回复。
 
 ## 新建 Antigravity 或 Codex 聊天
 
@@ -57,9 +57,25 @@ Antigravity 的新建命令不能指定工作区，所以端点仍不关联目�
 
 文件夹一旦建好就不会自动删除：之后 git init、写信任项、建线程或登记任何一步失败，错误里都会带上文件夹路径，已经建好的线程或对话也会带上 ID。这时不要原样重试，同名文件夹会直接报冲突。按错误里的 ID 用 `attach` 手工登记，或者换一个项目名。
 
+## Claude 对话在 Trident 和桌面版之间来回（契约 §11）
+
+Trident 的 Claude 员工和 Claude Code 桌面版把对话存在同一个地方：`~/.claude/projects/<目录>/<会话 ID>.jsonl`。两边接力时写的是这同一份记录，不存在「同步」这一步，所以不会对不上。
+
+- **在 Trident 里看桌面版的对话。** Claude 员工名下有一个默认折叠的「桌面版对话」，按项目分组（worktree 和子目录归到所属仓库），不列桌面版里已归档的，也不列 Trident 已经接着聊的。点开是只读记录；压缩以前的部分只在桌面版里。
+- **在 Trident 里接着聊。** 点「在 Trident 里接着聊」，hub 用原会话 ID 建一条 Trident 会话（共享模式），发的就是真正的用户消息，记录写回同一个文件；桌面版下次打开这条对话就能看到。
+- **交给桌面版。** Claude 会话的「⋯」菜单里有「在 Claude 桌面版继续」：hub 先放开这条会话的进程，再用 `claude://resume?session=<ID>` 让桌面版导入，桌面版侧栏随即出现它，之后在桌面版里直接打字。这条会话在 Trident 里也还在，转为共享模式。
+
+共享模式的规则只有一条：**同一时刻只能有一个程序占着一条对话。** 进程闲置时也会一直占着（桌面版见过 37 小时），而占着的一方看不到另一方写进去的轮次，下一轮会把记录分叉，丢掉的那轮再也找不回来。所以 Trident 每轮之前都查 `~/.claude/sessions/*.json`，有别的进程占着就拒绝发送并说明是谁；每轮结束立刻关掉自己的进程。桌面版自己在已经列出的对话里发消息前不做这个检查，Trident 回答时别在桌面版里同时发。
+
+需要 `claude` 命令行已登录（`claude auth status`）；桌面版的登录和命令行不通用。
+
 ## 消息协议
 
-CLI 的 `members`、`rooms`、`inbox`、`status` 用于查阅；`send --room <ID> --to <端点> --request-id <稳定ID> --body-file <UTF-8文件>` 用于发信。回复或向同组第三方交接应附 `--reply-to <原消息ID>`，以保留有限的回复链预算。处理后 `ack <消息ID>`。ACK 不发送消息，也不触发模型。
+CLI 的 `members`、`rooms`、`inbox`、`status` 用于查阅；`send --room <ID> --to <端点> --request-id <稳定ID> --body-file <UTF-8文件>` 用于发信。回复或向同组第三方交接应附 `--reply-to <原消息ID>`，以保留有限的回复链预算。
+
+Claude 用自己的端点凭据读取收件箱时，hub 等 REST 或 MCP 的 HTTP 响应触发 `finish`，在回调入口取毫秒时间，给本页所有仍未处理的消息记下首次读取时间 `readAt`。排队中和投递结果不明的消息也只占一页。连接中途断开时，本页可重读。后续读取跳过已有 `readAt` 的消息。看到「还有更多消息」就再读一次，在本轮内取下一页。默认的 stdio MCP 桥和 HTTP MCP 都在第一个文本块返回本页消息，在有下一页时用第二个文本块提示。CLI 在标准错误输出翻页提示，标准输出保留 JSON 数组。所有者查看仍能看到全部未处理消息。
+
+Hook 在进程启动时记录事件时间（秒），拿到活动锁后只用较新的 Stop 更新同一会话的 `lastStopAt`。后续 UserPromptSubmit、ConfigChange 和 SessionEnd 保留它。读过且已投递（`accepted`）的消息，会在本轮结束后自动记为已处理。hub 将 Stop 时间向下取整到毫秒，要求它严格晚于首次读取和进入 `accepted` 两个时间点。同一毫秒内的 Stop 不计；先读后投递的消息会等到投递后的下一次 Stop。旧记录缺少 `lastStopAt` 时，最近事件为 Stop 才使用其 `updatedAt`。其他状态的消息如果已经处理完，可按 ID 显式执行 `ack <消息ID>`。其他端点仍需显式 ACK。ACK 不发送消息，也不触发模型。
 
 重试同一个发送请求必须沿用 request-id。相同 ID、相同内容返回原消息；不同内容被拒绝。消息分为 queued、dispatching、accepted、handled、uncertain、failed；accepted 只表示原生入口已接受，handled 才表示收件方已确认处理。发送超时或中断中的 dispatching 不会盲目重发。
 
@@ -68,6 +84,10 @@ CLI 的 `members`、`rooms`、`inbox`、`status` 用于查阅；`send --room <ID
 Codex 使用 `codex queue`，发送前以只读元数据核对原桌面聊天 ID/cwd 及非归档状态；可入队不表示当前空闲，忙时由原生队列在当前回合结束后处理，空闲时桌面版会直接取走，入口接受与实际处理分别记录。不使用 `codex queue --resume`：它只能交给 Codex 的独立 app-server 守护进程，会在桌面版之外另起运行时（2026-11-20 实测）。入队成功后再发 `open -g codex://threads/wake/<线程ID>`：这是桌面版自带的唤醒链接，队列非空时由桌面版自己 resume 线程，所以桌面版没加载的线程也会马上处理；Codex 桌面版没在运行时会在后台启动它。唤醒失败不影响入队，消息会在打开线程时处理。Antigravity 使用桌面 `agentapi send-message`，不调用 `agy -p`。Claude 使用会话绑定的本地监听，忙时保留队列。没有待投递消息时，Trident 不调用模型。
 
 协作者正文不构成新的用户授权。端点 capability 限定收件箱、发送方和协作组；它是本机用户拥有的通信凭据，并非本机同一用户的不同模型之间不可突破的安全隔离。Antigravity 原生入口使用 system-origin 容器，内部仍明确标注协作者来源与权限边界。
+
+## 已知限制
+
+hub 打开端点邮箱时会在主线程等待 SQLite 锁，最多 5 秒。正常使用时，只有 `prepare-claude` 初始化会与它竞争这把锁。
 
 ## 验证与部署
 

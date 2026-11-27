@@ -2,7 +2,12 @@ import type {
   AgentDescriptor,
   AgentHealth,
   BroadcastResult,
+  ClaudeConversation,
+  ClaudeConversationHistory,
+  ClaudeDesktopOpen,
+  ClaudeHolder,
   EffortOption,
+  ImageInput,
   ModelOption,
   OrgView,
   PipelineRun,
@@ -89,6 +94,29 @@ export const desktopApi = {
   probe: (id: string) => request(`/api/desktop/endpoints/${encodeURIComponent(id)}/probe`, { method: 'POST', ...jsonBody({}) }),
   createConversation: (input: { surface: 'antigravity' | 'codex'; title: string; prompt: string; model?: string; cwd?: string; project?: string }) =>
     request<{ endpoint: DesktopEndpointRow }>('/api/desktop/conversations', { method: 'POST', ...jsonBody(input) }),
+}
+
+const claudePath = (nativeId: string): string => `/api/claude/conversations/${encodeURIComponent(nativeId)}`
+
+/** The machine's Claude Code conversations and the hand-over to Claude Code desktop (contract §11). */
+export const claudeApi = {
+  conversations: (signal?: AbortSignal) => request<ClaudeConversation[]>('/api/claude/conversations', { signal }),
+  conversation: (nativeId: string, signal?: AbortSignal) => request<ClaudeConversationHistory>(claudePath(nativeId), { signal }),
+  /** Who holds the conversation right now: a registry read, cheap enough to poll. */
+  holders: (nativeId: string, signal?: AbortSignal) => request<ClaudeHolder[]>(`${claudePath(nativeId)}/holders`, { signal }),
+  /** Binds the conversation to a Trident session in sharing mode and returns that session. */
+  adopt: (nativeId: string) => request<SessionRecord>(`${claudePath(nativeId)}/adopt`, { method: 'POST', ...jsonBody({}) }),
+  /** Asks the hub to open the conversation in Claude Code desktop. */
+  open: (nativeId: string) => request<ClaudeDesktopOpen>(`${claudePath(nativeId)}/open`, { method: 'POST', ...jsonBody({}) }),
+  /** Parks a message on a shared session; the hub sends it once nobody else holds the conversation. */
+  park: (sessionId: string, text: string) =>
+    request<SessionRecord>(`/api/sessions/${encodeURIComponent(sessionId)}/park`, { method: 'POST', ...jsonBody({ text }) }),
+  /** Takes a parked message back; `text` is null when there was none. */
+  unpark: (sessionId: string) =>
+    request<{ text: string | null }>(`/api/sessions/${encodeURIComponent(sessionId)}/park`, { method: 'DELETE' }),
+  /** Puts a Trident Claude session into sharing mode and opens it in Claude Code desktop. */
+  share: (sessionId: string) =>
+    request<{ session: SessionRecord } & ClaudeDesktopOpen>(`/api/sessions/${encodeURIComponent(sessionId)}/share`, { method: 'POST', ...jsonBody({}) }),
 }
 
 /** An error returned by the hub, carrying its stable machine-readable code. */
@@ -239,7 +267,7 @@ export const api: {
   createSession(body: { agentId: string; cwd: string; model?: string | null; effort?: string | null; title?: string }): Promise<SessionRecord>
   session(id: string): Promise<SessionRecord>
   events(id: string, since?: number): Promise<StoredEvent[]>
-  prompt(id: string, text: string): Promise<{ promptId: string }>
+  prompt(id: string, text: string, images?: readonly ImageInput[]): Promise<{ promptId: string }>
   cancel(id: string): Promise<void>
   close(id: string): Promise<void>
   /** Close AND forget the record. This is what the session list's × means. */
@@ -305,7 +333,11 @@ export const api: {
     const suffix = since === undefined ? '/events' : `/events?since=${encodeURIComponent(String(since))}`
     return request(sessionPath(id, suffix))
   },
-  prompt: (id, text) => request(sessionPath(id, '/prompt'), { method: 'POST', ...jsonBody({ text }) }),
+  prompt: (id, text, images) =>
+    request(
+      sessionPath(id, '/prompt'),
+      { method: 'POST', ...jsonBody(images && images.length > 0 ? { text, images } : { text }) },
+    ),
   cancel: (id) => request(sessionPath(id, '/cancel'), { method: 'POST' }),
   close: (id) => request(sessionPath(id, '/close'), { method: 'POST' }),
   remove: (id) => request(sessionPath(id), { method: 'DELETE' }),

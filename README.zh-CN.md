@@ -77,7 +77,7 @@ Gemini）恢复异家审查，代价是按 token 付费。
 
 - 只支持 macOS（在 Apple Silicon 上测过），界面和大部分提示是中文。
 - 还没有让一个不带作者本机配置的人，在干净的 Mac 上从头装过。
-- 接续已有的 Claude Code Desktop 原会话是实验功能，需要一个 Trident 不带的 Python 运行时，
+- Claude Code Desktop 原会话监听模块随仓库提供，只需 Python 3.9+。可用 `prepare-claude --python <绝对路径>` 指定解释器，
   见 [docs/desktop-conversations.md](docs/desktop-conversations.md)。
 - 代码以 `docs/architecture.md` 这份契约为准，内部变化很快。
 
@@ -142,10 +142,40 @@ Antigravity 的条款写得很明确：Google 的 [FAQ](https://antigravity.goog
 套餐（Google AI Pro/Ultra）不支持被第三方应用驱动，这样做可能导致账号被暂停。这就是 `agy`
 默认不启用的原因：hub 没有以 `TRIDENT_ANTIGRAVITY=1` 启动时，Trident 不会启动 `agy`、不读它的
 模型和额度，也不驱动 Antigravity 桌面版。Trident 的 `agy` 适配器目前只支持订阅登录，API key 接入
-在路线图上。如果你了解风险后仍要启用：在 `trident.org.json` 里把 `agy` 设成 `"active": true`，
-用 `TRIDENT_ANTIGRAVITY=1 npm run hub -- install` 安装 hub，再运行一次
-`mkdir -p -m 700 ~/.trident/agy-login && HOME=~/.trident/agy-login agy` 登录。之后它的 OAuth 刷新
-令牌会复制进它的沙箱目录，而且它的回合能联网。
+在路线图上。
+
+## 满血模式
+
+满血模式由 agy 接工程任务，Codex 和 agy 互审。需要能使用 Claude Code 的 Claude 订阅、能使用
+Codex 的 ChatGPT 订阅，以及用于 Antigravity 的 Google AI Pro 或 Ultra 订阅。先用
+`claude auth login` 和 `codex login` 登录，再在 Trident 仓库目录运行：
+
+```sh
+node scripts/init-project.mjs /项目路径 --full
+npm run hub -- install --full
+```
+
+第一条生成完整组织图。确实要覆盖已有的 `trident.org.json` 时加 `--force`。首次开启时，终端会要求
+你原样输入「我已了解」或「I understand」。无交互终端且尚无确认记录时，请本人阅读风险说明后
+传入 `--i-understand-antigravity-risk`。两条命令共用 `~/.trident/antigravity-risk-ack` 中的私有确认记录。
+
+Google 说明，消费者套餐不支持由第三方应用驱动 Antigravity。用 Trident 驱动 agy 违反 Google
+服务条款，可能导致你自己的 Google 账号被暂停或终止。风险由你自己的 Google 账号承担，
+Trident 无法改变 Google 条款或授权这种用法。[Google Antigravity FAQ](https://antigravity.google/docs/faq)
+
+安装器提示尚未登录时，请在终端执行它打印的登录命令。专用登录固定在
+`~/.trident/agy-login`，与 hub 数据目录无关。
+
+```sh
+mkdir -p -m 700 ~/.trident/agy-login && AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true HOME=~/.trident/agy-login agy
+```
+
+登录 Google 账号、退出 agy，再运行一次 `npm run hub -- install --full`。Trident 会把 OAuth 刷新令牌
+复制到 agy 的沙箱目录，agy 的回合可以联网。
+
+关闭时运行 `npm run hub -- install --no-full`，再把组织图里 agy 的 `active` 改成 `false`，默认接活人
+和 Codex 的评审人改回 `codex`，并移除 Codex 重复的 `reviewFallback`。也可以执行
+`node scripts/init-project.mjs /项目路径 --force` 重新生成默认组织图。
 
 ## 目录
 

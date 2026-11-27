@@ -163,3 +163,38 @@ test('clearQuotaHold distinguishes one model, the account and every member hold'
     assert.ok(calls.every((call) => method(call) === 'DELETE'))
   })
 })
+
+test('prompt omits images for text-only sends and includes raw base64 images when supplied', async () => {
+  await withFetch(
+    () => new Response(JSON.stringify({ promptId: 'prm_1' }), { status: 202 }),
+    async (calls) => {
+      await api.prompt('ses_1', '只发文字')
+      await api.prompt('ses_1', '空数组也只发文字', [])
+      await api.prompt('ses_1', '', [{ mimeType: 'image/png', data: 'iVBORw0KGgo=' }])
+      await api.prompt('ses_1', '带图提问', [
+        { mimeType: 'image/jpeg', data: '/9j/4AAQ' },
+        { mimeType: 'image/webp', data: 'UklGRg==' },
+      ])
+
+      assert.equal(calls.length, 4)
+      assert.equal(calls[0].url, 'http://localhost:4312/api/sessions/ses_1/prompt')
+      assert.equal(method(calls[0]), 'POST')
+      assert.equal(calls[0].init.body, JSON.stringify({ text: '只发文字' }))
+      assert.equal(calls[1].init.body, JSON.stringify({ text: '空数组也只发文字' }))
+      assert.equal(
+        calls[2].init.body,
+        JSON.stringify({ text: '', images: [{ mimeType: 'image/png', data: 'iVBORw0KGgo=' }] }),
+      )
+      assert.equal(
+        calls[3].init.body,
+        JSON.stringify({
+          text: '带图提问',
+          images: [
+            { mimeType: 'image/jpeg', data: '/9j/4AAQ' },
+            { mimeType: 'image/webp', data: 'UklGRg==' },
+          ],
+        }),
+      )
+    },
+  )
+})

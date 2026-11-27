@@ -8,9 +8,14 @@ export default defineConfig({
   build: { outDir: 'dist', emptyOutDir: true, sourcemap: true },
   server: {
     port: 4318,
+    // The page and the proxied API carry the hub token; Vite's default CORS would let any
+    // other localhost page read them, so the dev server answers same-origin only.
+    cors: false,
     proxy: {
-      '/api': { target: HUB, changeOrigin: true },
-      '/ws': { target: HUB.replace(/^http/, 'ws'), ws: true },
+      // Exactly `/api/…`: a bare `/api` would reach the hub's page fallback, which inlines the token.
+      '^/api/': { target: HUB, changeOrigin: true },
+      // The hub refuses any Host but its own loopback address, so the proxy must rewrite it.
+      '/ws': { target: HUB.replace(/^http/, 'ws'), ws: true, changeOrigin: true },
     },
   },
 })

@@ -1,5 +1,6 @@
-import type { ContentBlock, ModelOption, SessionRecord, SessionStatus, StoredEvent, ToolStatus } from '@trident/protocol'
+import type { ContentBlock, ImageInput, ModelOption, SessionRecord, SessionStatus, StoredEvent, ToolStatus } from '@trident/protocol'
 import type { AgentRow } from '../api.js'
+import { imageUnsupportedReason } from '../prompt-images.js'
 import { agentProfiles, isStudioAgent, studioAgents } from './studio-data.js'
 import type { StudioAgent } from './Avatar.js'
 
@@ -309,13 +310,24 @@ export const retryDisabledReason = (input: {
   hasSession: boolean
   status: SessionStatus | null | undefined
   retrying: boolean
-  lastPrompt: string | null
+  lastPrompt: string | { text: string; images: readonly ImageInput[] } | null
+  promptError?: string | null
+  acceptsImages?: boolean
+  agentName?: string
 }): string | undefined => {
   if (!input.hasSession) return '请先选择会话'
   if (input.status === 'running') return '本轮结束后才能重试'
   if (input.status === 'closed') return '会话已关闭'
   if (input.retrying) return '正在重试'
+  if (input.promptError) return input.promptError
   if (input.lastPrompt === null) return '找不到上一句提问'
+  if (
+    typeof input.lastPrompt === 'object' &&
+    input.lastPrompt.images.length > 0 &&
+    input.acceptsImages === false
+  ) {
+    return imageUnsupportedReason(input.agentName || '当前员工')
+  }
   return undefined
 }
 

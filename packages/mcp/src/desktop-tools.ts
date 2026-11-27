@@ -7,6 +7,18 @@ export function registerDesktopTools(server: McpServer, hub: HubClient, checkIde
   const invoke = async (method: string, path: string, body: unknown, signal: AbortSignal) => {
     try {
       await checkIdentity(signal)
+      if (path === '/api/desktop/inbox') {
+        const page = await hub.request<unknown[] | { messages: unknown[]; surface: string; headers: Record<string, string> }>(
+          method, path + '?view=stdio', body, 30_000, signal,
+        )
+        // Older hubs ignore the requested view and return their original array.
+        const content = [{ type: 'text' as const, text: JSON.stringify(Array.isArray(page) ? page : page.messages, null, 2) }]
+        if (!Array.isArray(page) && page.headers['X-Trident-Inbox-More'] === 'true') {
+          content.push({ type: 'text', text: page.surface === 'claude'
+            ? '还有更多消息。请在本轮再次读取收件箱，获取下一页。' : '还有更多消息。处理并 ACK 本批后，请再次读取收件箱。' })
+        }
+        return { content }
+      }
       return { content: [{ type: 'text' as const, text: JSON.stringify(await hub.request(method, path, body, 30_000, signal), null, 2) }] }
     } catch (error) {
       return { isError: true, content: [{ type: 'text' as const, text: error instanceof Error ? error.message : 'Desktop messaging failed' }] }

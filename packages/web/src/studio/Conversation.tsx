@@ -1,11 +1,22 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { AnimatePresence, m } from 'motion/react'
 import type { SessionRecord, StoredEvent } from '@trident/protocol'
-import { api } from '../api.js'
+import { api, claudeApi } from '../api.js'
 import { Markdown } from '../components/Markdown.js'
-import { lastUserMessageText } from '../retry.js'
+import {
+  agentAcceptsImages,
+  carryWithImagesError,
+  extractDroppedFiles,
+  hasDraggedFiles,
+  imageUnsupportedReason,
+  parkWithImagesError,
+  restoreHubUserImages,
+  type DraftImage,
+} from '../prompt-images.js'
+import { lastUserPrompt } from '../retry.js'
 import { stallNotice, stallNoticeText } from '../stall-notice.js'
-import { actions, useStore } from '../store.js'
+import { nativeActions, pollWhileVisible, useNative } from '../claude-native-store.js'
+import { actions, getState, useStore } from '../store.js'
 import {
   advanceTranscriptMatchIndex,
   findTranscriptMatchKeys,
@@ -22,6 +33,7 @@ import {
   isNearBottom,
   leadsRun,
   liveThoughtDeltaSeqs,
+  parseMention,
   permissionLabel,
   retryDisabledReason,
   segmentEnd,
@@ -31,6 +43,8 @@ import {
   transcriptItems,
   type TranscriptItem,
 } from './conversation-data.js'
+import { openedNote } from './ClaudeConversation.js'
+import { holderNote, isClaudeShared, sharedTranscript } from './claude-native.js'
 import { ItemRow } from './ItemRow.js'
 import { EmployeeRow, Note, StepsGroup, ThoughtLine, Typing } from './Messages.js'
 import { agentProfiles } from './studio-data.js'
@@ -38,8 +52,35 @@ import { agentProfiles } from './studio-data.js'
 /** Rows rendered before the older ones are folded behind a button. */
 const windowSize = 300
 const emptyEvents: StoredEvent[] = []
+const emptyDraftImages: readonly DraftImage[] = []
 const emptyStreaming = { assistant: '', thought: '' }
 const message = (cause: unknown): string => (cause instanceof Error ? cause.message : String(cause))
+
+/**
+ * Put text on the clipboard: the async API first, then the older copy command, which works in
+ * windows that refuse the async one (some embedded browsers). True when either succeeded.
+ */
+async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text)
+    return true
+  } catch {
+    const area = document.createElement('textarea')
+    area.value = text
+    area.setAttribute('readonly', '')
+    area.style.position = 'fixed'
+    area.style.opacity = '0'
+    document.body.append(area)
+    area.select()
+    try {
+      return document.execCommand('copy')
+    } catch {
+      return false
+    } finally {
+      area.remove()
+    }
+  }
+}
 
 /** The 「对话」 tab: thread, find bar, notices and the input area for one session. */
 export function Conversation({ session, agent }: { session: SessionRecord; agent: StudioAgent }) {
@@ -75,6 +116,183 @@ export function Conversation({ session, agent }: { session: SessionRecord; agent
   const [now, setNow] = useState(() => Date.now())
 
   const running = session.status === 'running'
+  // A session shared with Claude Code desktop shows the transcript both apps write (contract §11).
+  const nativeId = isClaudeShared(session) ? session.externalId : null
+  const native = useNative((s) => (nativeId ? s.histories[nativeId] : undefined))
+  const closed = session.status === 'closed'
+  const parked = session.parkedPrompt ?? null
+  const holderAnswer = useNative((s) => (nativeId ? s.holders[nativeId] : undefined))
+  // Only answers asked for since this conversation came on screen (or the page became visible
+  // again) count: the desktop may have opened it or let it go meanwhile.
+  // The threshold is taken in the visibility handler itself, which is registered before the polls'
+  // own handlers, so the reads the return triggers are already past it.
+  const visibleFrom = useRef(0)
+  const [, setShownAt] = useState(0)
+  useEffect(() => {
+    const onVisible = (): void => {
+      if (document.visibilityState !== 'visible') return
+      visibleFrom.current = nativeActions.holderSeq()
+      setShownAt((n) => n + 1)
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => document.removeEventListener('visibilitychange', onVisible)
+  }, [])
+  const openedFrom = useMemo(() => nativeActions.holderSeq(), [nativeId])
+  const shownFrom = Math.max(openedFrom, visibleFrom.current)
+  const answer = holderAnswer && holderAnswer.seq > shownFrom ? holderAnswer : undefined
+  const draft = useStore((s) => s.drafts[sessionId] ?? '')
+  const draftImages = useStore((s) => s.draftImages[sessionId] ?? emptyDraftImages)
+  const readingImages = useStore((s) => (s.readingImages[sessionId] ?? 0) > 0)
+  const agents = useStore((s) => s.agents)
+  const agentRow = agents.find((row) => row.descriptor.id === session.agentId) ?? null
+  const accepts = agentAcceptsImages(agentRow?.descriptor)
+  const agentName = agentProfiles[agent].name
+  const [draggingFiles, setDraggingFiles] = useState(false)
+  const [nativeNote, setNativeNote] = useState<string | null>(null)
+  const [holdNote, setHoldNote] = useState<string | null>(null)
+  const [carrying, setCarrying] = useState(false)
+  const [parking, setParking] = useState(false)
+  const [unparking, setUnparking] = useState(false)
+
+  useEffect(() => {
+    if (!draggingFiles) return
+    const clear = (): void => setDraggingFiles(false)
+    window.addEventListener('dragend', clear)
+    window.addEventListener('drop', clear)
+    return () => {
+      window.removeEventListener('dragend', clear)
+      window.removeEventListener('drop', clear)
+    }
+  }, [draggingFiles])
+  // Who holds it decides whether the composer can send; a registry read every 5 s is cheap.
+  useEffect(() => {
+    if (!nativeId || running || closed) return
+    void nativeActions.readHolders(nativeId)
+    return pollWhileVisible(() => void nativeActions.readHolders(nativeId), 5_000)
+  }, [nativeId, running, closed])
+  // While Trident's own turn runs, its process is the holder; that is no reason to hand anything over.
+  const heldNote = !closed && !running && answer?.holders ? holderNote(answer.holders) : null
+  // Until this showing's first answer nobody knows; a failed read leaves the decision to the hub.
+  const sendBlocked = !nativeId || closed
+    ? undefined
+    : parking
+      ? '正在交给 Trident 存起来…'
+      : heldNote ? `${heldNote}，现在发不了` : answer === undefined && !running ? '正在确认桌面版有没有占着它…' : undefined
+  // A note about the last attempt only means something while the conversation is still held.
+  useEffect(() => {
+    if (!heldNote) setHoldNote(null)
+  }, [heldNote])
+
+  // 「带到桌面版发」: the draft goes to the clipboard and the conversation opens in the desktop app.
+  const carry = async (): Promise<void> => {
+    if (carrying || parking) return
+    const currentState = getState()
+    const carryErr = carryWithImagesError(
+      (currentState.draftImages[sessionId]?.length ?? 0) > 0,
+      (currentState.readingImages[sessionId] ?? 0) > 0,
+    )
+    if (carryErr) {
+      setHoldNote(carryErr)
+      return
+    }
+    const text = currentState.drafts[sessionId] ?? ''
+    setCarrying(true)
+    setHoldNote(null)
+    try {
+      const copied = text.trim() ? await copyText(text) : false
+      const result = await nativeActions.share(sessionId)
+      actions.adoptSession(result.session)
+      // Clear only what was copied and is now open to paste; anything typed since belongs to the next message.
+      if (copied && result.opened && getState().drafts[sessionId] === text) actions.setDraft(sessionId, '')
+      setHoldNote(!text.trim()
+        ? openedNote(result)
+        : copied
+          ? (result.opened ? '已复制，并在桌面版里打开了这条对话：粘贴（⌘V）后回车。' : `已复制。${openedNote(result)}`)
+          : `没能自动复制：请选中输入框里的话复制，再到桌面版里粘贴。${result.opened ? '桌面版里已经打开了这条对话。' : openedNote(result)}`)
+    } catch (cause) {
+      setHoldNote(`没能在桌面版打开：${message(cause)}`)
+    } finally {
+      setCarrying(false)
+    }
+  }
+  // 「等它空了再发」: the hub keeps the message and sends it itself once nobody holds the conversation.
+  // Without a live connection the session.updated patch does not arrive; the list carries it instead.
+  const refreshIfOffline = (): void => {
+    if (getState().connection !== 'open') void actions.refreshSessions().catch(() => undefined)
+  }
+  const park = async (): Promise<void> => {
+    if (carrying || parking || unparking) return
+    const currentState = getState()
+    const parkErr = parkWithImagesError(
+      (currentState.draftImages[sessionId]?.length ?? 0) > 0,
+      (currentState.readingImages[sessionId] ?? 0) > 0,
+    )
+    if (parkErr) {
+      setHoldNote(parkErr)
+      return
+    }
+    const text = currentState.drafts[sessionId] ?? ''
+    if (!text.trim()) return
+    if (parseMention(text, session.agentId)) {
+      setHoldNote('带 @ 的转交不能排队：等这条对话能发时再转交。')
+      return
+    }
+    // Out of the composer before the request: nothing can send the same text while it is on its way.
+    actions.setDraft(sessionId, '')
+    setParking(true)
+    setHoldNote(null)
+    try {
+      await claudeApi.park(sessionId, text)
+    } catch (cause) {
+      const current = getState().drafts[sessionId] ?? ''
+      actions.setDraft(sessionId, current.length > 0 ? `${text}\n\n${current}` : text)
+      setHoldNote(`没能存下这句话：${message(cause)}（已放回输入框）`)
+    } finally {
+      setParking(false)
+      // Even a request that failed on the way back may have been stored.
+      refreshIfOffline()
+    }
+  }
+  const unpark = async (): Promise<void> => {
+    if (parking || unparking) return
+    setUnparking(true)
+    setHoldNote(null)
+    try {
+      const { text } = await claudeApi.unpark(sessionId)
+      if (text === null) return
+      const current = getState().drafts[sessionId] ?? ''
+      actions.setDraft(sessionId, current.length > 0 ? `${current}\n\n${text}` : text)
+    } catch (cause) {
+      setHoldNote(`取不回来：${message(cause)}`)
+    } finally {
+      setUnparking(false)
+      refreshIfOffline()
+    }
+  }
+  const parkedPreview = parked
+    ? (Array.from(parked.text).length > 60 ? `${Array.from(parked.text).slice(0, 60).join('')}…` : parked.text)
+    : ''
+  // Read on open even mid-turn, so the thread is never only the live tail.
+  useEffect(() => {
+    if (nativeId) void nativeActions.loadHistory(nativeId)
+  }, [nativeId])
+  useEffect(() => {
+    if (!nativeId || running || closed) return
+    // Right after a turn ends, then every 15 s (while visible) for whatever the desktop wrote meanwhile.
+    void nativeActions.loadHistory(nativeId)
+    return pollWhileVisible(() => void nativeActions.loadHistory(nativeId), 15_000)
+  }, [nativeId, running, closed])
+  const shownEvents = useMemo(
+    () =>
+      nativeId
+        ? restoreHubUserImages(
+            sharedTranscript(native?.history?.events ?? null, events, native?.loadedAt ?? null),
+            events,
+            native?.history?.events ?? null,
+          )
+        : events,
+    [nativeId, native, events],
+  )
 
   // Keyed by session in Studio, so this runs once per conversation shown.
   useEffect(() => {
@@ -92,8 +310,8 @@ export function Conversation({ session, agent }: { session: SessionRecord; agent
     return () => clearInterval(t)
   }, [running])
 
-  const hiddenThoughtSeqs = useMemo(() => liveThoughtDeltaSeqs(events, streaming.thought), [events, streaming.thought])
-  const items = useMemo(() => transcriptItems(events, hiddenThoughtSeqs), [events, hiddenThoughtSeqs])
+  const hiddenThoughtSeqs = useMemo(() => liveThoughtDeltaSeqs(shownEvents, streaming.thought), [shownEvents, streaming.thought])
+  const items = useMemo(() => transcriptItems(shownEvents, hiddenThoughtSeqs), [shownEvents, hiddenThoughtSeqs])
   const leads = useMemo(() => leadsRun(items), [items])
   const segments = useMemo(() => threadSegments(items), [items])
   /** Which step group each folded item sits in, so find can open the group around a hit. */
@@ -104,7 +322,13 @@ export function Conversation({ session, agent }: { session: SessionRecord; agent
     }
     return map
   }, [segments])
-  const lastPrompt = useMemo(() => lastUserMessageText(events), [events])
+  const lastUserEvent = useStore((s) => s.retryPositions[sessionId]?.message ?? null)
+  const retryTarget = useMemo(
+    () => (lastUserEvent ? lastUserPrompt([lastUserEvent]) : null),
+    [lastUserEvent],
+  )
+  const lastPrompt = retryTarget?.ok ? retryTarget : null
+  const promptError = retryTarget && !retryTarget.ok ? retryTarget.reason : null
   const answered = useMemo(() => hasAssistantAnswer(events), [events])
   const stall = stallNotice(events, session.status, now)
 
@@ -289,14 +513,28 @@ export function Conversation({ session, agent }: { session: SessionRecord; agent
     }
   }
 
-  const blockedReason = retryDisabledReason({ hasSession: true, status: session.status, retrying, lastPrompt })
+  const blockedReason =
+    retryDisabledReason({
+      hasSession: true,
+      status: session.status,
+      retrying,
+      lastPrompt,
+      promptError,
+      acceptsImages: accepts,
+      agentName,
+    }) ?? sendBlocked
   const retry = async (): Promise<void> => {
     if (lastPrompt === null || blockedReason !== undefined) return
+    if (getState().retryPositions[sessionId]?.message !== lastUserEvent) return
     // The store refuses a second start while one is in flight, which a double click could otherwise slip past.
     if (!actions.startRetry(sessionId)) return
     pinned.current = true
     try {
-      await api.prompt(sessionId, lastPrompt)
+      await api.prompt(
+        sessionId,
+        lastPrompt.text,
+        lastPrompt.images.length > 0 ? lastPrompt.images : undefined,
+      )
     } catch (cause) {
       actions.setRetryError(sessionId, message(cause))
     } finally {
@@ -334,8 +572,62 @@ export function Conversation({ session, agent }: { session: SessionRecord; agent
       />
     )
 
+  const cvClass = `${findOpen ? 'cv finding' : 'cv'}${draggingFiles ? ' dragging-files' : ''}`
+  const hasParkCandidate = Boolean(draft.trim()) || draftImages.length > 0 || readingImages
+
   return (
-    <div className={findOpen ? 'cv finding' : 'cv'}>
+    <div
+      className={cvClass}
+      onDragEnter={(e) => {
+        if (!hasDraggedFiles(e.dataTransfer)) return
+        e.preventDefault()
+        setDraggingFiles(true)
+      }}
+      onDragOver={(e) => {
+        if (!hasDraggedFiles(e.dataTransfer)) return
+        e.preventDefault()
+        e.dataTransfer.dropEffect = closed ? 'none' : 'copy'
+        if (!draggingFiles) setDraggingFiles(true)
+      }}
+      onDragLeave={(e) => {
+        const nextTarget = e.relatedTarget
+        if (nextTarget instanceof Node && e.currentTarget.contains(nextTarget)) return
+        setDraggingFiles(false)
+      }}
+      onDrop={(e) => {
+        if (!hasDraggedFiles(e.dataTransfer)) return
+        e.preventDefault()
+        setDraggingFiles(false)
+        const dropped = extractDroppedFiles(e.dataTransfer)
+        if (dropped.length === 0) return
+        void actions.attachDraftFiles(sessionId, dropped, {
+          closed,
+          acceptsImages: accepts,
+          agentName,
+        })
+        if (!closed && accepts) {
+          window.dispatchEvent(new CustomEvent('trident:focus-composer'))
+        }
+      }}
+    >
+      {draggingFiles ? (
+        <div className={`cv-drop-overlay${!accepts || closed ? ' blocked' : ''}`} aria-live="polite">
+          <div className="cv-drop-card">
+            <b>
+              {closed
+                ? '这个会话已经关闭'
+                : !accepts
+                  ? imageUnsupportedReason(agentName)
+                  : '松开鼠标添加图片'}
+            </b>
+            <span>
+              {closed || !accepts
+                ? '无法向当前对话添加图片附件'
+                : '支持 PNG、JPEG、WebP、GIF · 最多 6 张 · 单张不超过 5 MB'}
+            </span>
+          </div>
+        </div>
+      ) : null}
       <div
         ref={scrollerRef}
         className="cv-scroll"
@@ -404,6 +696,28 @@ export function Conversation({ session, agent }: { session: SessionRecord; agent
           </m.div>
         ) : null}
         </AnimatePresence>
+        {nativeId ? (
+          <div className="native-banner" role="note">
+            <span>这条对话和 Claude 桌面版共用一份记录；每一轮都会先确认桌面版没有占着它。Trident 回答时，别在桌面版里同时发消息。</span>
+            <button
+              type="button"
+              onClick={() => {
+                setNativeNote(null)
+                nativeActions.open(nativeId).then(
+                  (result) => setNativeNote(openedNote(result)),
+                  (cause: unknown) => setNativeNote(`打开失败：${message(cause)}`),
+                )
+              }}
+            >
+              在桌面版打开
+            </button>
+            {native?.history?.compacted || (native?.history?.omitted ?? 0) > 0 ? (
+              <span className="native-dim">更早的部分只在桌面版里（已压缩或太长）。</span>
+            ) : null}
+            {native?.error ? <span className="native-held">读不出原始记录：{native.error}</span> : null}
+            {nativeNote ? <span className="native-dim">{nativeNote}</span> : null}
+          </div>
+        ) : null}
         <div className="cv-thread">
           {firstShown > 0 ? (
             <button type="button" className="cv-older" onClick={showOlder}>
@@ -538,10 +852,49 @@ export function Conversation({ session, agent }: { session: SessionRecord; agent
           ) : null}
         </AnimatePresence>
       </div>
+      {nativeId && (heldNote || parked || holdNote) ? (
+        <div className="native-hold" role="status">
+          {heldNote ? (
+            <>
+              <span className="native-held">{heldNote}，现在从这里发不了。</span>
+              <span className="native-hold-actions">
+                <button type="button" disabled={carrying || parking} title="复制输入框里的话，并在桌面版里打开这条对话" onClick={() => void carry()}>
+                  {carrying ? '正在打开…' : '带到桌面版发'}
+                </button>
+                <button
+                  type="button"
+                  disabled={carrying || parking || unparking || !hasParkCandidate}
+                  title={
+                    draftImages.length > 0 || readingImages
+                      ? '暂存只支持文字'
+                      : !draft.trim()
+                        ? '先在输入框里写好要说的话'
+                        : parked && parked.error === null
+                          ? '用输入框里的话替换正在等的那句'
+                          : '交给 Trident 存着，桌面版一放开就自动发出'
+                  }
+                  onClick={() => void park()}
+                >
+                  {parking ? '正在存…' : parked && parked.error === null ? '用这句替换等着的' : '等它空了再发'}
+                </button>
+              </span>
+            </>
+          ) : null}
+          {parked ? (
+            <span className={parked.error ? 'native-held' : undefined} title={parked.text}>
+              {parked.error ? `这句没有自动发出（${parked.error}）：` : '等桌面版放开后自动发送：'}
+              {parkedPreview}
+              <button type="button" disabled={parking || unparking} onClick={() => void unpark()}>放回输入框</button>
+            </span>
+          ) : null}
+          {holdNote ? <span className="native-dim">{holdNote}</span> : null}
+        </div>
+      ) : null}
       <Composer
         session={session}
         agent={agent}
         hasAssistantAnswer={answered}
+        sendBlocked={sendBlocked}
         onSent={() => {
           pinned.current = true
           setShowJump(false)

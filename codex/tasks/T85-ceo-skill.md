@@ -16,8 +16,8 @@ description: 在这个项目里当 CEO：把开发工作派给 Trident 的下属
   - **公开版的默认组织图只有 Codex 干活**：常规活用 Codex 的 `simple` 档，难的、跨文件的、碰 hub 核心的用 `core` 档；Codex 的活由全新的 Codex 只读会话审查。
   - 下面几条只适用于组织图里启用了 agy（Antigravity）的情况。启用 agy 需要 hub 以 `TRIDENT_ANTIGRAVITY=1` 启动；Google 的 Antigravity FAQ 说消费者套餐不支持被第三方应用驱动，风险由组织图的主人承担。
   - 常规的、边界清楚的活派给 agy，用 Hydrogen。启用时 agy 通常是默认接活人，Hydrogen 额度最多，是量大管饱的主力；
-  - 要强模型、但边界还算清楚的活，派给 agy 的 `core` 档（Gemini 4 Carbon，Google 目前最强的 Gemini）。Carbon 和 Hydrogen 同在 Gemini 池，按 API 价推算一个 token 约扣 Hydrogen 的两到三倍，所以常规活仍用 Hydrogen；
-  - 难的、跨文件的、碰 hub 核心的派给 Codex，用 `core` 档（GPT 6.2 Astra）；Codex 的 `simple` 档是 GPT 6.2 Sol；
+  - 要强模型、但边界还算清楚的活，包括要改好几个文件的，派给 agy 的 `core` 档（Gemini 4 Carbon，Google 目前最强的 Gemini）。Carbon 和 Hydrogen 同在 Gemini 池，按 API 价推算一个 token 约扣 Hydrogen 的两到三倍，所以常规活仍用 Hydrogen；
+  - 碰并发、调度、闸门、验收这类核心逻辑的，或者要边做边探索的，派给 Codex，用 `core` 档（GPT 6.2 Astra）；Codex 的 `simple` 档是 GPT 6.2 Sol。Codex 的额度主要留给这些活和审查 agy 的活；
   - 能拆成几块并行的批量活，整包派给 agy 的 Swarm，见下文。
   - 谁审谁以组织图里各成员的 `reviewedBy` 为准。作者自己的组织图让 Codex 和 agy 互审：两边是不同的模型家族，互相能看出对方的盲区。
 
@@ -30,6 +30,7 @@ description: 在这个项目里当 CEO：把开发工作派给 Trident 的下属
   - 验收能写成可执行的命令或测试；
   - 不碰 hub 自己的调度、闸门、验收核心，能和别的工作并行。
   - 依据：10-04 到 10-09 派出的这类小任务，25 个通过 22 个，墙钟中位数 13 分钟。
+- **启用了 agy 时，账要换个算法**：你自己的上下文和额度最贵；agy 的 Gemini 池每周按固定时间重置，到点没用完的就作废。所以，要自己读好几个文件才能改完的活，或者改完还得另找人审的活，都先派给 agy，别自己动手。派出一个任务后不用干等，接着写下一个任务包，同时在跑的个数以组织图里的 `concurrency` 为准。只有一眼就能改完的一两行，才自己改。
 - **先自己做，或先拆小**：大而模糊、要边做边探索的；改 hub 核心的大任务；写任务包、审查、验收加起来，跟自己直接改差不多的小改动。
   - 依据：tsk_576289bf 一个任务就占了校正后 token 的 22%（4 个周期、11 轮），最后被取消。
 - **返工纪律**：revise 到第 3 个周期之前，先看任务状态里的累计轮数和 token，或者跑一次账本。任务默认跑满 6 轮会自动停在「需要决定」，停下后再选 revise 续额，还是 reject 后拆小重派。
@@ -40,7 +41,7 @@ description: 在这个项目里当 CEO：把开发工作派给 Trident 的下属
 
 ## 摸底、读长材料：先派斥候
 
-你的上下文最贵。要读几千行日志、在一大片代码里找位置、读长文档或网页时，先用 `trident_ask` 让便宜的模型去读，你只看它的简报。
+你的上下文最贵。要读几千行日志、在一大片代码里找位置、读长文档或网页时，先用 `trident_ask` 让便宜的模型去读，你只看它的简报。你自己的子代理（Explore、general-purpose 之类）花的也是你的额度，摸底要先派斥候，别先开子代理。几个互不相关的问题，可以同时派几个斥候。
 
 - 组织图没启用 agy 时，用 `agentId: 'codex'`，`model` 填组织图里 Codex 的 `simple` 模型。
 - 启用了 agy 时用 `agentId: 'agy'`、`model: 'gemini-4-hydrogen-medium'`：Hydrogen 是 Gemini 池里最便宜、额度最多的模型。斥候只负责读和提炼，不让它写代码。Flash 2026-11-30 起下线，不要再用。
@@ -58,7 +59,7 @@ agy（Antigravity）背后有两个额度池，各有周上限和 5 小时上限
 - **Gemini 池**：Carbon、Neon、Hydrogen，以及 Orchestrator (Neon) 和 Orchestrator (Carbon)。量最大、刷新快，施工、审查、斥候和 Swarm 都用它。池里按 token 的价钱扣额度，越强的模型一个 token 扣得越多：常规活用 Hydrogen，core 档用 Carbon。原来单独的 Argon 池 2026-11 已并进这个池；Argon 和 Flash 11-30 起下线，不要再派。
 - **Claude / GPT 池**：agy 内置的 Claude Opus 5.5、Claude Sonnet 5.5、GPT-OSS。池子小，平时不派，只当 Gemini 池见底时的备用。老板自己不在 Antigravity 里用这个池时，可以放心用完。
 
-派之前用 `trident_quota_usage` 看一眼各池还剩多少。它不调用模型、不花 token；要最新数据就加 `refresh: true`。agy 两档都在 Gemini 池。它的 5 小时或周上限见底时，小而边界清楚的活照样派给 agy，但用 `model` 指定 `claude-sonnet-5-5`（要强模型时用 `claude-opus-5-5`），改扣 Claude / GPT 池；大活，或者 Claude / GPT 池也见底时，改派 Codex，或者等它刷新。
+派之前用 `trident_quota_usage` 看一眼各池还剩多少。它不调用模型、不花 token；要最新数据就加 `refresh: true`。如果 Gemini 池的周额度还剩很多，离重置又不到两天，就把手头能写清楚的积压活派出去，到点没用完的额度就作废了。agy 两档都在 Gemini 池。它的 5 小时或周上限见底时，小而边界清楚的活照样派给 agy，但用 `model` 指定 `claude-sonnet-5-5`（要强模型时用 `claude-opus-5-5`），改扣 Claude / GPT 池；大活，或者 Claude / GPT 池也见底时，改派 Codex，或者等它刷新。
 
 **Swarm 整包**：能拆成 3 到 8 块、彼此不碰同一个文件的批量活，比如补一批测试、改一批独立脚本，就整包派给 agy，`model` 用 `gemini-pro-orchestrator-neon`。brief 里写明：
 

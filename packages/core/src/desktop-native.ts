@@ -1,6 +1,7 @@
 import { execFile, execFileSync, spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { on } from 'node:events'
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, closeSync, constants, fchmodSync, fstatSync, openSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, isAbsolute, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -13,7 +14,7 @@ import { ANTIGRAVITY_DISABLED_REMEDY, antigravityEnabled } from './antigravity-s
 
 /** Local native clients are configurable for hermetic process-level tests. */
 export type NativeDesktopOptions = {
-  dataDir: string; repoRoot: string; legacyRoot?: string; python?: string; node?: string
+  dataDir: string; repoRoot: string; python?: string; node?: string
   codexCommand?: string; codexRoot?: string; openCommand?: string; antigravityRoot?: string
   projectsRoot?: string; gitCommand?: string
   /** Defaults to `antigravityEnabled()`; tests pass it explicitly. */
@@ -155,16 +156,63 @@ export async function readClaudeReadiness(directory: string, nativeId: string, n
   } catch { return offline }
 }
 
+// Keep the on-disk schema compatible with the bundled listener and enrolled mailboxes.
+function withClaudeMailbox<T>(endpointDir: string, operation: (db: DatabaseSync) => T): T {
+  const folder = join(endpointDir, '.peer-mailbox')
+  mkdirSync(folder, { recursive: true, mode: 0o700 })
+  if (!lstatSync(folder).isDirectory()) throw new TridentError('bad_request', 'Expected a private mailbox directory')
+  chmodSync(folder, 0o700)
+  const file = join(folder, 'messages.sqlite3')
+  for (const suffix of ['', '-wal', '-shm', '-journal']) {
+    const path = file + suffix
+    const stat = lstatSync(path, { throwIfNoEntry: false })
+    if (stat && !stat.isFile()) throw new TridentError('bad_request', 'Expected a regular mailbox file')
+    if (suffix && !stat) continue
+    const flags = constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK | (suffix ? 0 : constants.O_CREAT)
+    let fd: number
+    try { fd = openSync(path, flags, 0o600) } catch (error) {
+      // SQLite may remove WAL sidecars when the hook closes its last connection.
+      if (suffix && (error as NodeJS.ErrnoException).code === 'ENOENT') continue
+      throw error
+    }
+    try {
+      if (!fstatSync(fd).isFile()) throw new TridentError('bad_request', 'Expected a regular mailbox file')
+      fchmodSync(fd, 0o600)
+    } finally { closeSync(fd) }
+  }
+  const db = new DatabaseSync(file)
+  try {
+    db.exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
+      CREATE TABLE IF NOT EXISTS messages (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          id TEXT NOT NULL UNIQUE,
+          from_peer TEXT NOT NULL CHECK (from_peer IN ('codex', 'claude')),
+          to_peer TEXT NOT NULL CHECK (to_peer IN ('codex', 'claude')),
+          subject TEXT NOT NULL,
+          body TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          reply_to TEXT REFERENCES messages(id),
+          read_at TEXT,
+          request_id TEXT NOT NULL,
+          CHECK (from_peer <> to_peer),
+          UNIQUE (from_peer, request_id)
+      );
+      CREATE INDEX IF NOT EXISTS messages_inbox ON messages (to_peer, read_at, seq);
+      CREATE TABLE IF NOT EXISTS primary_sessions (
+          peer TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          bound_at TEXT NOT NULL
+      );`)
+    return operation(db)
+  } finally { db.close() }
+}
+
 /** Uses the existing desktop transports; never starts codex exec, claude -p or agy -p. */
 export function createNativeDesktopTransport(opts: NativeDesktopOptions): DesktopTransport {
-  const legacyRoot = opts.legacyRoot ?? join(homedir(), 'Documents/Codex/dialogue-pairing')
-  const python = opts.python ?? join(homedir(), '.local/bin/python3')
-  const node = opts.node ?? process.execPath
   const agyRoot = opts.antigravityRoot ?? join(homedir(), '.gemini/antigravity')
   const agyAllowed = opts.antigravityEnabled ?? antigravityEnabled()
   const requireAgy = (): void => { if (!agyAllowed) throw new TridentError('agent_unavailable', ANTIGRAVITY_DISABLED_REMEDY) }
   const directory = (endpoint: DesktopEndpoint): string => desktopEndpointDirectory(opts.dataDir, endpoint.id)
-  const legacyCli = join(legacyRoot, 'runtime/peer_bridge.py')
   const codexCommand = opts.codexCommand ?? 'codex'
   const codexEnv = opts.codexRoot ? { ...process.env, CODEX_HOME: opts.codexRoot } : process.env
   const codexCwd = (id: string): string | null => {
@@ -404,20 +452,35 @@ export function createNativeDesktopTransport(opts: NativeDesktopOptions): Deskto
         const response = JSON.parse(stdout) as { response?: { sendMessage?: { recipientId?: string } } }
         return { state: response.response?.sendMessage?.recipientId === endpoint.nativeId ? 'accepted' : 'uncertain', receipt: { transport: 'antigravity-agentapi', nativeId: endpoint.nativeId } }
       }
-      const body = join(directory(endpoint), `${message.id}.txt`)
-      if (!/^[a-zA-Z0-9_-]+$/u.test(message.id)) throw new TridentError('bad_request', 'Invalid message id')
-      if (existsSync(body)) {
-        if (lstatSync(body).isSymbolicLink() || readFileSync(body, 'utf8') !== notice) throw new TridentError('conflict', 'Native message receipt content changed')
-      } else writeFileSync(body, notice, { flag: 'wx', mode: 0o600 })
-      const stdout = await runDesktopCommand(python, [legacyCli, '--workspace', directory(endpoint), '--peer', 'codex', 'send',
-        '--subject', `Trident ${message.id}`, '--body-file', body, '--request-id', message.id], { signal })
-      const result = JSON.parse(stdout) as { message?: { id?: string } }
-      return { state: result.message?.id ? 'accepted' : 'uncertain', receipt: { transport: 'claude-async-rewake', nativeMessageId: result.message?.id ?? null } }
+      signal?.throwIfAborted()
+      return withClaudeMailbox(directory(endpoint), db => {
+        db.prepare(`INSERT INTO messages(id, from_peer, to_peer, subject, body, created_at, request_id)
+          VALUES (?, 'codex', 'claude', ?, ?, ?, ?) ON CONFLICT(from_peer, request_id) DO NOTHING`)
+          .run(randomUUID(), `Trident ${message.id}`, notice, new Date().toISOString(), message.id)
+        const row = db.prepare("SELECT id,body FROM messages WHERE from_peer='codex' AND request_id=?").get(message.id)
+        if (row?.body !== notice) throw new TridentError('conflict', 'Native message receipt content changed')
+        return { state: 'accepted', receipt: { transport: 'claude-async-rewake', nativeMessageId: row.id } }
+      })
     },
     async acknowledge(endpoint, message, signal) {
       if (endpoint.surface !== 'claude') return
-      const code = `import sys,json,sqlite3; from pathlib import Path; sys.path.insert(0,sys.argv[1]); from peer_bridge import Mailbox; box=Mailbox(Path(sys.argv[2]),'claude'); rows=box.db.execute('SELECT id FROM messages WHERE request_id=?',(sys.argv[3],)).fetchall(); box.ack([r[0] for r in rows]) if rows else None; box.close()`
-      await runDesktopCommand(python, ['-c', code, join(legacyRoot, 'runtime'), directory(endpoint), message.id], { signal })
+      signal?.throwIfAborted()
+      withClaudeMailbox(directory(endpoint), db => {
+        db.prepare("UPDATE messages SET read_at=? WHERE from_peer='codex' AND request_id=? AND read_at IS NULL")
+          .run(new Date().toISOString(), message.id)
+      })
+    },
+    async turnEndedSince(endpoint, sinceMs, signal) {
+      if (endpoint.surface !== 'claude' || signal?.aborted) return false
+      try {
+        const path = join(directory(endpoint), 'activity.json')
+        if (!lstatSync(path).isFile()) return false
+        const activity = json(path)
+        const stop = Object.hasOwn(activity, 'lastStopAt') ? activity.lastStopAt
+          : activity.event === 'Stop' ? activity.updatedAt : undefined
+        return activity.nativeId === endpoint.nativeId && typeof stop === 'number'
+          && Number.isFinite(stop * 1000) && Math.floor(stop * 1000) > sinceMs
+      } catch { return false }
     },
   }
 }

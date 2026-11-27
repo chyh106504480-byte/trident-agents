@@ -8,6 +8,7 @@ import type {
   ContentBlock,
   EffortOption,
   ModelOption,
+  ParkedPrompt,
   PipelineRun,
   PipelineSpec,
   SearchHit,
@@ -82,6 +83,7 @@ const emptySession = (id: string): SessionRecord => ({
   hubTools: true,
   leadTaskId: null,
   resumeId: null,
+  parkedPrompt: null,
 })
 
 type SqlRow = Record<string, unknown>
@@ -108,6 +110,13 @@ const parseTags = (value: unknown): string[] => {
   } catch {
     return []
   }
+}
+
+const parseParkedPrompt = (value: unknown): ParkedPrompt | null => {
+  const { text, parkedAt, error } = parseObject(value)
+  if (typeof text !== 'string' || !text.trim() || typeof parkedAt !== 'number' || !Number.isFinite(parkedAt)
+    || (error !== null && typeof error !== 'string')) return null
+  return { text, parkedAt, error }
 }
 
 const parseModels = (value: unknown): ModelOption[] | null => {
@@ -167,6 +176,7 @@ const rowToSession = (row: SqlRow): SessionRecord => ({
   hubTools: Number(row.hub_tools) !== 0,
   leadTaskId: row.lead_task_id == null ? null : String(row.lead_task_id),
   resumeId: row.resume_id === null ? null : String(row.resume_id),
+  parkedPrompt: parseParkedPrompt(row.parked_prompt),
 })
 
 const rowToEvent = (row: SqlRow): StoredEvent => {
@@ -354,7 +364,8 @@ export function createSessionStore(opts?: StoreOptions): SessionStore {
       access TEXT NOT NULL DEFAULT 'workspace-write',
       hub_tools INTEGER NOT NULL DEFAULT 1,
       lead_task_id TEXT,
-      resume_id TEXT
+      resume_id TEXT,
+      parked_prompt TEXT
     );
     CREATE TABLE IF NOT EXISTS events (
       session_id TEXT NOT NULL,
@@ -406,6 +417,9 @@ export function createSessionStore(opts?: StoreOptions): SessionStore {
   if (!sessionColumns.has('resume_id')) {
     database.exec('ALTER TABLE sessions ADD COLUMN resume_id TEXT')
   }
+  if (!sessionColumns.has('parked_prompt')) {
+    database.exec('ALTER TABLE sessions ADD COLUMN parked_prompt TEXT')
+  }
   if (!sessionColumns.has('effort')) {
     database.exec('ALTER TABLE sessions ADD COLUMN effort TEXT')
   }
@@ -413,8 +427,8 @@ export function createSessionStore(opts?: StoreOptions): SessionStore {
   const insertSession = database.prepare(`
     INSERT INTO sessions (
       id, agent_id, external_id, cwd, title, status, model, effort, created_at, updated_at,
-      last_stop_reason, error, tags, access, hub_tools, lead_task_id, resume_id
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      last_stop_reason, error, tags, access, hub_tools, lead_task_id, resume_id, parked_prompt
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `)
   const selectSession = database.prepare('SELECT * FROM sessions WHERE id = ?')
   const selectExternalSession = database.prepare(
@@ -424,7 +438,7 @@ export function createSessionStore(opts?: StoreOptions): SessionStore {
     UPDATE sessions SET
       agent_id = ?, external_id = ?, cwd = ?, title = ?, status = ?, model = ?, effort = ?,
       created_at = ?, updated_at = ?, last_stop_reason = ?, error = ?, tags = ?,
-      access = ?, hub_tools = ?, lead_task_id = ?, resume_id = ?
+      access = ?, hub_tools = ?, lead_task_id = ?, resume_id = ?, parked_prompt = ?
     WHERE id = ?
   `)
   const deleteSessionRow = database.prepare('DELETE FROM sessions WHERE id = ?')
@@ -521,6 +535,7 @@ export function createSessionStore(opts?: StoreOptions): SessionStore {
           hubTools: rec.hubTools ?? true,
           leadTaskId: rec.leadTaskId ?? null,
           resumeId: rec.resumeId ?? null,
+          parkedPrompt: rec.parkedPrompt ?? null,
           createdAt: Date.now(),
           updatedAt: Date.now(),
         }
@@ -532,6 +547,7 @@ export function createSessionStore(opts?: StoreOptions): SessionStore {
         hubTools: rec.hubTools ?? true,
         leadTaskId: rec.leadTaskId ?? null,
         resumeId: rec.resumeId ?? null,
+        parkedPrompt: rec.parkedPrompt ?? null,
         createdAt: now,
         updatedAt: now,
       }
@@ -553,6 +569,7 @@ export function createSessionStore(opts?: StoreOptions): SessionStore {
         session.hubTools ? 1 : 0,
         session.leadTaskId ?? null,
         session.resumeId ?? null,
+        session.parkedPrompt ? JSON.stringify(session.parkedPrompt) : null,
       )
       return session
     },
@@ -598,6 +615,7 @@ export function createSessionStore(opts?: StoreOptions): SessionStore {
         hubTools: patch.hubTools ?? current.hubTools ?? true,
         leadTaskId: 'leadTaskId' in patch ? patch.leadTaskId ?? null : current.leadTaskId ?? null,
         resumeId: 'resumeId' in patch ? patch.resumeId ?? null : current.resumeId ?? null,
+        parkedPrompt: 'parkedPrompt' in patch ? patch.parkedPrompt ?? null : current.parkedPrompt ?? null,
         updatedAt: Date.now(),
       }
       updateSessionRow.run(
@@ -617,6 +635,7 @@ export function createSessionStore(opts?: StoreOptions): SessionStore {
         updated.hubTools ? 1 : 0,
         updated.leadTaskId ?? null,
         updated.resumeId ?? null,
+        updated.parkedPrompt ? JSON.stringify(updated.parkedPrompt) : null,
         id,
       )
       return updated

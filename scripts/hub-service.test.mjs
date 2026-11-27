@@ -1,8 +1,15 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { chmod, mkdtemp, mkdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { PassThrough } from 'node:stream'
+import { confirmAntigravityRisk, RISK_FLAG } from './antigravity-risk.mjs'
+
+// The existing project test script enumerates script test files explicitly.
+import './doctor.test.mjs'
 import {
   defaultBusyCheck,
   defaultHealthCheck,
@@ -722,4 +729,181 @@ test('the default busy check: a refused connection is a hub that is not running,
   const started = Date.now()
   assert.deepEqual(await check(50), { unknown: true })
   assert.ok(Date.now() - started < 1_500, 'must give up at its own timeout, not wait for the caller')
+})
+
+test('Antigravity risk rejects EOF and non-exact interactive answers, then remembers consent privately', { timeout: 5_000 }, async (t) => {
+  const fixture = await makeFixture()
+  t.after(() => rm(fixture.root, { recursive: true, force: true }))
+  const dataDir = join(fixture.home, '.trident')
+  const ack = join(dataDir, 'antigravity-risk-ack')
+  const confirm = (answer) => {
+    const input = new PassThrough()
+    input.isTTY = true
+    const output = new PassThrough()
+    output.on('data', () => {})
+    const pending = confirmAntigravityRisk({ home: fixture.home, input, output, acknowledged: true, signal: AbortSignal.timeout(2_000) })
+    output.on('data', (chunk) => {
+      if (chunk.toString().includes('请原样输入')) queueMicrotask(() => input.end(answer))
+    })
+    return pending
+  }
+  await assert.rejects(confirm(undefined), { code: 'cancelled' })
+  await assert.rejects(confirm('我已了解 \n'), { code: 'cancelled' })
+  await assert.rejects(stat(dataDir), { code: 'ENOENT' })
+  await confirm('我已了解\n')
+  assert.match(await readFile(ack, 'utf8'), /^\d{4}-\d\d-\d\dT.*Z\n$/)
+  assert.equal((await stat(ack)).mode & 0o777, 0o600)
+  await confirmAntigravityRisk({
+    home: fixture.home, input: { isTTY: true }, print: () => assert.fail('already acknowledged'),
+  })
+  await rm(ack)
+  await confirm('I understand\n')
+})
+
+test('Antigravity risk requires the explicit flag without a TTY', { timeout: 5_000 }, async (t) => {
+  const fixture = await makeFixture()
+  t.after(() => rm(fixture.root, { recursive: true, force: true }))
+  const dataDir = join(fixture.home, '.trident')
+  const options = { home: fixture.home, input: { isTTY: false }, print: () => {} }
+  await assert.rejects(confirmAntigravityRisk(options), /--i-understand-antigravity-risk/)
+  await assert.rejects(stat(dataDir), { code: 'ENOENT' })
+  await confirmAntigravityRisk({ ...options, acknowledged: true })
+  assert.equal((await stat(join(dataDir, 'antigravity-risk-ack'))).mode & 0o777, 0o600)
+})
+
+test('install --full waits for dedicated login and then enables agy', { timeout: 5_000 }, async (t) => {
+  const fixture = await makeFixture()
+  t.after(() => rm(fixture.root, { recursive: true, force: true }))
+  const dataDir = join(fixture.home, '.trident')
+  const loginHome = join(dataDir, 'agy-login')
+  const hubDataDir = join(fixture.home, 'hub state')
+  fixture.deps.env.TRIDENT_DATA_DIR = hubDataDir
+  fixture.deps.env.XDG_DATA_HOME = join(fixture.home, 'xdg')
+  fixture.deps.input = { isTTY: false }
+  await assert.rejects(runHubService(['install', '--full'], fixture.deps), /--i-understand-antigravity-risk/)
+  await assert.rejects(stat(dataDir), { code: 'ENOENT' })
+  await mkdir(loginHome, { recursive: true, mode: 0o755 })
+  await assert.rejects(runHubService(['install', '--full', RISK_FLAG], fixture.deps), (error) =>
+    error.code === 'agent_unavailable' && error.message.includes('npm run hub -- install --full') &&
+    error.message.includes(`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true HOME='${loginHome}' agy`))
+  assert.equal((await stat(loginHome)).mode & 0o777, 0o700)
+  assert.deepEqual(fixture.writes, [])
+  assert.ok(fixture.calls.every(([cmd]) => cmd === 'print'))
+
+  const loginDir = join(loginHome, '.gemini', 'antigravity-cli')
+  await mkdir(loginDir, { recursive: true })
+  await writeFile(join(loginDir, 'antigravity-oauth-token'), 'fake login')
+  assert.equal(await runHubService(['install', '--full'], fixture.deps), 0)
+  const env = parsePlistEnvironment(await readFile(fixture.plist, 'utf8'))
+  assert.equal(env.TRIDENT_ANTIGRAVITY, '1')
+  assert.equal((await stat(join(dataDir, 'antigravity-risk-ack'))).mode & 0o777, 0o600)
+  assert.ok(fixture.calls.some(([cmd]) => cmd === 'bootstrap'))
+})
+
+test('ordinary install keeps the plist opt-in or accepts the environment, and --no-full overrides both', { timeout: 5_000 }, async (t) => {
+  const fixture = await makeFixture()
+  t.after(() => rm(fixture.root, { recursive: true, force: true }))
+  const installedFlag = async () => parsePlistEnvironment(await readFile(fixture.plist, 'utf8')).TRIDENT_ANTIGRAVITY
+  await runHubService(['install'], fixture.deps)
+  assert.equal(await installedFlag(), undefined)
+  fixture.deps.env.TRIDENT_ANTIGRAVITY = '1'
+  fixture.deps.input = { isTTY: false }
+  const originalPlist = await readFile(fixture.plist, 'utf8')
+  const writesBefore = fixture.writes.length
+  const callsBefore = fixture.calls.length
+  await assert.rejects(runHubService(['install'], fixture.deps), {
+    code: 'bad_request',
+    message: /npm run hub -- install --full --i-understand-antigravity-risk/,
+  })
+  assert.equal(await readFile(fixture.plist, 'utf8'), originalPlist)
+  assert.equal(fixture.writes.length, writesBefore)
+  assert.equal(fixture.calls.length, callsBefore)
+
+  const dataDir = join(fixture.home, '.trident')
+  await confirmAntigravityRisk({
+    home: fixture.home, input: fixture.deps.input, acknowledged: true, print: () => {},
+  })
+  await assert.rejects(runHubService(['install'], fixture.deps), { code: 'agent_unavailable' })
+  assert.equal(await readFile(fixture.plist, 'utf8'), originalPlist)
+  assert.equal(fixture.writes.length, writesBefore)
+  assert.equal(fixture.calls.length, callsBefore)
+  const loginDir = join(dataDir, 'agy-login', '.gemini', 'antigravity-cli')
+  await mkdir(loginDir, { recursive: true })
+  await writeFile(join(loginDir, 'antigravity-oauth-token'), 'fake login')
+  await runHubService(['install'], fixture.deps)
+  assert.equal(await installedFlag(), '1')
+  await rm(dataDir, { recursive: true })
+  delete fixture.deps.env.TRIDENT_ANTIGRAVITY
+  await runHubService(['install'], fixture.deps)
+  assert.equal(await installedFlag(), '1')
+  fixture.deps.env.TRIDENT_ANTIGRAVITY = '1'
+  await runHubService(['install', '--no-full'], fixture.deps)
+  assert.equal(await installedFlag(), undefined)
+  assert.throws(() => parseCliArgs(['install', '--full', '--no-full']), { code: 'bad_request' })
+  assert.throws(() => parseCliArgs(['restart', '--full']), { code: 'bad_request' })
+})
+
+test('full install rejects a plist FIFO without waiting for a writer', { timeout: 15_000 }, async (t) => {
+  const fixture = await makeFixture()
+  t.after(() => rm(fixture.root, { recursive: true, force: true }))
+  await mkdir(join(fixture.home, 'Library', 'LaunchAgents'), { recursive: true })
+  await promisify(execFile)('mkfifo', [fixture.plist], { timeout: 4_000, killSignal: 'SIGKILL' })
+  fixture.deps.signal = AbortSignal.timeout(3_000)
+  await assert.rejects(runHubService(['install', '--full'], fixture.deps), {
+    code: 'bad_request', message: /plist 必须是普通文件/,
+  })
+  assert.deepEqual(fixture.calls, [])
+  assert.deepEqual(fixture.writes, [])
+})
+
+test('full install refuses a symlinked login HOME before changing target permissions', { timeout: 5_000 }, async (t) => {
+  const fixture = await makeFixture()
+  t.after(() => rm(fixture.root, { recursive: true, force: true }))
+  const target = join(fixture.home, 'daily-home')
+  await mkdir(target, { mode: 0o755 })
+  await chmod(target, 0o755)
+  const configDir = join(fixture.home, '.trident')
+  await mkdir(configDir)
+  await symlink(target, join(configDir, 'agy-login'))
+  fixture.deps.input = { isTTY: false }
+  await assert.rejects(runHubService(['install', '--full', RISK_FLAG], fixture.deps), {
+    code: 'bad_request', message: /专用 HOME.*不能是符号链接/,
+  })
+  assert.equal((await stat(target)).mode & 0o777, 0o755)
+  assert.deepEqual(fixture.calls, [])
+  assert.deepEqual(fixture.writes, [])
+})
+
+test('environment opt-in reports a conflict if a concurrent install disabled agy', { timeout: 5_000 }, async (t) => {
+  const fixture = await makeFixture({ env: { TRIDENT_ANTIGRAVITY: '1' } })
+  t.after(() => rm(fixture.root, { recursive: true, force: true }))
+  await mkdir(join(fixture.home, 'Library', 'LaunchAgents'), { recursive: true })
+  await writeFile(fixture.plist, renderPlist(fixture.deps))
+  const disabled = renderPlist({ ...fixture.deps, env: {} })
+  const launchctl = fixture.deps.launchctl
+  fixture.deps.input = { isTTY: false }
+  fixture.deps.launchctl = async (argv) => {
+    if (argv[0] === 'print') await writeFile(fixture.plist, disabled)
+    return launchctl(argv)
+  }
+
+  await assert.rejects(runHubService(['install'], fixture.deps), {
+    code: 'conflict', message: /安装期间 agy 开关已被关闭/,
+  })
+  assert.equal(await readFile(fixture.plist, 'utf8'), disabled)
+  assert.deepEqual(fixture.calls.map(([command]) => command), ['print'])
+  assert.deepEqual(fixture.writes, [])
+})
+
+test('Antigravity risk ignores a FIFO acknowledgement without waiting for a writer', { timeout: 15_000 }, async (t) => {
+  const fixture = await makeFixture()
+  t.after(() => rm(fixture.root, { recursive: true, force: true }))
+  const configDir = join(fixture.home, '.trident')
+  await mkdir(configDir)
+  const ack = join(configDir, 'antigravity-risk-ack')
+  await promisify(execFile)('mkfifo', [ack], { timeout: 4_000, killSignal: 'SIGKILL' })
+  await assert.rejects(confirmAntigravityRisk({
+    home: fixture.home, input: { isTTY: false }, print: () => {}, signal: t.signal,
+  }), { code: 'bad_request', message: /--i-understand-antigravity-risk/ })
+  assert.ok((await stat(ack)).isFIFO())
 })

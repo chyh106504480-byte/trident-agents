@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { chmodSync, closeSync, existsSync, fstatSync, mkdtempSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
@@ -11,8 +11,14 @@ test('desktop enrollment files preserve other Claude hooks and do not install gl
     const { saveDesktopBinding, installClaudeHooks } = await import('./desktop-chat.mjs')
     const cwd = join(root, 'project'); mkdirSync(join(cwd, '.claude'), { recursive: true })
     const original = { permissions: { allow: ['Read'] }, hooks: { Stop: [{ hooks: [{ type: 'command', command: 'existing-hook' }] }] } }
+    const state = join(root, "Alice's state", 'desktop-endpoints', 'endpoint-test')
+    const old = `"/old/python" "/old path/desktop-claude-hook.py" --state "${state}" --native-id 'native-id' --cwd "${cwd}" --legacy-root '/old'`
+    const retained = [old.replace("'native-id'", "'native-id-2'"), old.replace('desktop-claude-hook.py', 'audit-desktop-claude-hook.py'),
+      old.replace(state, state + '-other'), old.replace('/old/python', '/bin/echo'),
+      old.replace(`--cwd "${cwd}"`, `--cwd "${cwd}-other"`)].map(command => ({ type: 'command', command }))
+    original.hooks.Stop[0].hooks.push({ type: 'command', command: old }, ...retained)
     writeFileSync(join(cwd, '.claude/settings.local.json'), JSON.stringify(original))
-    const binding = saveDesktopBinding({ dataDir: join(root, 'state'), baseUrl: 'http://127.0.0.1:4317', repoRoot: root,
+    const binding = saveDesktopBinding({ dataDir: join(root, "Alice's state"), baseUrl: 'http://127.0.0.1:4317', repoRoot: root,
       result: { endpoint: { id: 'endpoint-test', nativeId: 'native-id', surface: 'claude', cwd, title: 'test', hostId: 'local' }, key: 'private-test-key' } })
     assert.equal(statSync(binding.file).mode & 0o777, 0o600)
     installClaudeHooks(binding, { initialize: false })
@@ -20,13 +26,41 @@ test('desktop enrollment files preserve other Claude hooks and do not install gl
     const settings = JSON.parse(readFileSync(join(cwd, '.claude/settings.local.json'), 'utf8'))
     assert.deepEqual(settings.permissions, original.permissions)
     assert.equal(settings.hooks.Stop.length, 2)
-    assert.equal(settings.hooks.Stop[0].hooks[0].command, 'existing-hook')
+    assert.deepEqual(settings.hooks.Stop[0].hooks, [original.hooks.Stop[0].hooks[0], ...retained])
+    assert.ok(!settings.hooks.Stop[1].hooks[0].command.includes('--legacy-root'))
     assert.ok(settings.hooks.Stop[1].hooks[0].command.includes('desktop-claude-hook.py'))
     assert.ok(!JSON.stringify(settings).includes('private-test-key'))
     const registration = JSON.parse(readFileSync(join(binding.directory, 'mcp-registration.json'), 'utf8'))
     assert.equal(registration.env.TRIDENT_DESKTOP_BINDING, binding.file)
     assert.ok(!JSON.stringify(registration).includes('private-test-key'))
   } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('prepare replaces the recorded custom interpreter command when reinstalling all Claude hooks', async t => {
+  const { saveDesktopBinding, installClaudeHooks, findClaudePython } = await import('./desktop-chat.mjs')
+  const python = findClaudePython()
+  if (!python) return t.skip('No eligible Python 3.9+ interpreter for prepare')
+  const root = mkdtempSync(join(tmpdir(), 'trident-change-interpreter-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const first = join(root, 'custom interpreter'), next = join(root, 'replacement interpreter')
+  symlinkSync(python, first)
+  symlinkSync(python, next)
+  const binding = saveDesktopBinding({ dataDir: join(root, 'state'), baseUrl: 'http://127.0.0.1:4317',
+    repoRoot: fileURLToPath(new URL('../', import.meta.url)),
+    result: { endpoint: { id: 'endpoint-test', nativeId: 'native', surface: 'claude', cwd: root, hostId: 'local' }, key: 'test-key' } })
+  const record = join(binding.directory, 'claude-hook-command.json')
+  for (const interpreter of [first, next, next]) {
+    const { settingsFile } = installClaudeHooks(binding, { python: interpreter })
+    const commands = JSON.parse(readFileSync(record, 'utf8'))
+    const [command] = commands
+    assert.ok(command.startsWith(`'${interpreter}' `))
+    assert.deepEqual(commands, [command])
+    assert.equal(statSync(record).mode & 0o777, 0o600)
+    const settings = JSON.parse(readFileSync(settingsFile, 'utf8'))
+    for (const event of ['SessionStart', 'UserPromptSubmit', 'Stop', 'ConfigChange', 'SessionEnd']) {
+      assert.deepEqual(settings.hooks[event].flatMap(entry => entry.hooks.map(hook => hook.command)), [command])
+    }
+  }
 })
 
 test('Claude enrollment installs real scoped ConfigChange and SessionEnd hooks idempotently', async () => {
@@ -93,6 +127,34 @@ test('scoped CLI MCP mode speaks initialize/notifications/tools protocol and ret
     inbox: 'own-only',
   })
   await assert.rejects(invokeDesktopMcp(binding, { method: 'POST', path: '/endpoints', body: {} }), /scoped/)
+})
+
+test('Claude CLI keeps inbox JSON on stdout and reports the next page for REST and MCP', async t => {
+  const { saveDesktopBinding, runDesktopChat } = await import('./desktop-chat.mjs')
+  const root = mkdtempSync(join(tmpdir(), 'trident-cli-pages-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const endpoint = { id: 'endpoint_reader', nativeId: 'reader', surface: 'claude', cwd: root, hostId: 'local' }
+  const binding = saveDesktopBinding({ dataDir: root, baseUrl: 'http://127.0.0.1:4317', repoRoot: root, result: { endpoint, key: 'key' } })
+  const page = [{ id: 'mail-1' }]
+  const out = t.mock.method(console, 'log', () => {})
+  const hints = t.mock.method(console, 'error', () => {})
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const req = new Request(url, init)
+    if (req.url.endsWith('/inbox')) return Response.json(page, { headers: { 'X-Trident-Inbox-More': 'true' } })
+    if (req.url.endsWith('/self')) return Response.json(endpoint)
+    const rpc = await req.json()
+    if (rpc.method === 'notifications/initialized') return new Response(null, { status: 202 })
+    const result = rpc.method === 'initialize'
+      ? { protocolVersion: '2025-03-26', capabilities: {}, serverInfo: { name: 'test', version: '1' } }
+      : { content: [{ type: 'text', text: JSON.stringify(page) }, { type: 'text', text: '还有更多消息。' }] }
+    return Response.json({ jsonrpc: '2.0', id: rpc.id, result })
+  })
+  for (const mode of [[], ['--mcp']]) {
+    await runDesktopChat(['--binding', binding.file, ...mode, 'inbox'])
+    assert.deepEqual(JSON.parse(out.mock.calls.at(-1).arguments[0]), page)
+    assert.match(hints.mock.calls.at(-1).arguments[0], /再次运行 inbox，获取下一页/u)
+  }
+  assert.equal(hints.mock.callCount(), 2)
 })
 
 test('installClaudeHooks atomically replaces settings.local.json via rename with 0600 permissions and no leftover tmp files', async () => {
@@ -324,39 +386,69 @@ test('duty CLI sets and clears the project with owner credentials', async t => {
   assert.deepEqual(calls, [])
 })
 
-test('the experimental Claude listener names every missing dependency before touching settings', async () => {
-  const { claudeHookMissing, installClaudeHooks, saveDesktopBinding } = await import('./desktop-chat.mjs')
-  const present = new Set(['/py', '/rt/runtime/peer_wake.py', '/rt/runtime/peer_bridge.py'])
-  assert.deepEqual(claudeHookMissing({ legacyRoot: '/rt', python: '/py', exists: (file) => present.has(file) }), [])
-  assert.deepEqual(claudeHookMissing({ legacyRoot: '/none', python: '/nopy', hookScript: '/repo/hook.py', exists: () => false }),
-    ['Python 3（/nopy）', '/none/runtime/peer_wake.py', '/none/runtime/peer_bridge.py', '/repo/hook.py'])
+test('Claude Python discovery skips missing, old and installer executables in order', async t => {
+  const { claudePythonCandidates, findClaudePython } = await import('./desktop-chat.mjs')
+  assert.deepEqual(claudePythonCandidates(), [join(homedir(), '.local/bin/python3'), '/opt/homebrew/bin/python3',
+    '/usr/local/bin/python3', '/Library/Developer/CommandLineTools/usr/bin/python3',
+    '/Applications/Xcode.app/Contents/Developer/usr/bin/python3'])
+  const root = mkdtempSync(join(tmpdir(), 'trident-python-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const candidates = ['missing', 'old', 'first', 'second'].map(name => join(root, name))
+  for (const [i, path] of candidates.entries()) {
+    if (i) writeFileSync(path, `#!/bin/sh\necho ${i} >> "${root}/calls"\nexit ${i === 1 ? 1 : 0}\n`, { mode: 0o700 })
+  }
+  const shim = join(root, 'shim')
+  symlinkSync('/usr/bin/python3', shim)
+  const previous = process.env.TRIDENT_PYTHON
+  try {
+    delete process.env.TRIDENT_PYTHON
+    assert.equal(findClaudePython(undefined, ['/usr/bin/python3', shim, ...candidates]), candidates[2])
+    assert.equal(readFileSync(join(root, 'calls'), 'utf8'), '1\n2\n')
+    process.env.TRIDENT_PYTHON = candidates[3]
+    assert.equal(findClaudePython(undefined, candidates), candidates[3])
+    assert.equal(findClaudePython(candidates[2], candidates), candidates[2])
+    for (const invalid of ['python3', '/usr/bin/python3', shim, candidates[0], candidates[1]]) {
+      assert.equal(findClaudePython(invalid, candidates), null)
+    }
+  } finally {
+    if (previous === undefined) delete process.env.TRIDENT_PYTHON
+    else process.env.TRIDENT_PYTHON = previous
+  }
+})
+
+test('Claude prepare names missing prerequisites before touching settings', async () => {
+  const { installClaudeHooks, saveDesktopBinding } = await import('./desktop-chat.mjs')
   const root = mkdtempSync(join(tmpdir(), 'trident-hook-missing-'))
   try {
     const cwd = join(root, 'project'); mkdirSync(cwd)
     const binding = saveDesktopBinding({ dataDir: join(root, 'state'), baseUrl: 'http://127.0.0.1:4317', repoRoot: root,
       result: { endpoint: { id: 'endpoint-test', nativeId: 'native-id', surface: 'claude', cwd, hostId: 'local' }, key: 'private-test-key' } })
-    assert.throws(() => installClaudeHooks(binding, { legacyRoot: join(root, 'missing-runtime'), python: join(root, 'missing-python') }),
-      (error) => /实验功能/u.test(error.message) && error.message.includes('peer_bridge.py'))
+    assert.throws(() => installClaudeHooks(binding, { python: join(root, 'missing-python') }),
+      (error) => /Python 3.9\+/u.test(error.message) && error.message.includes('desktop_claude_wake.py') && error.message.includes('--python'))
     assert.equal(existsSync(join(cwd, '.claude')), false)
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
-test('the Claude listener refuses a runtime that exists but cannot be imported, before touching settings', async () => {
-  const { installClaudeHooks, saveDesktopBinding } = await import('./desktop-chat.mjs')
+test('Claude prepare checks the bundled module and binds the original session', async t => {
+  const { findClaudePython, installClaudeHooks, saveDesktopBinding } = await import('./desktop-chat.mjs')
+  const python = findClaudePython()
+  if (!python) return t.skip('No eligible absolute Python 3.9+ executable')
   const root = mkdtempSync(join(tmpdir(), 'trident-hook-import-'))
-  try {
-    const runtime = join(root, 'runtime-root', 'runtime'); mkdirSync(runtime, { recursive: true })
-    writeFileSync(join(runtime, 'peer_wake.py'), 'EVENTS = ()\n')
-    writeFileSync(join(runtime, 'peer_bridge.py'), 'class Mailbox: pass\n')
-    mkdirSync(join(root, 'scripts')); writeFileSync(join(root, 'scripts', 'desktop-claude-hook.py'), '')
-    writeFileSync(join(root, 'scripts', 'desktop-chat.mjs'), '')
-    const cwd = join(root, 'project'); mkdirSync(cwd)
-    const binding = saveDesktopBinding({ dataDir: join(root, 'state'), baseUrl: 'http://127.0.0.1:4317', repoRoot: root,
-      result: { endpoint: { id: 'endpoint-test', nativeId: 'native-id', surface: 'claude', cwd, hostId: 'local' }, key: 'private-test-key' } })
-    // An old peer_wake without listen/valid_scope must be caught by the real import check.
-    assert.throws(() => installClaudeHooks(binding, { legacyRoot: join(root, 'runtime-root'), python: '/usr/bin/python3' }),
-      (error) => /实验功能/u.test(error.message) && error.message.includes('valid_scope'))
-    assert.equal(existsSync(join(cwd, '.claude')), false)
-  } finally { rmSync(root, { recursive: true, force: true }) }
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const scripts = join(root, 'scripts')
+  mkdirSync(scripts)
+  for (const name of ['desktop-claude-hook.py', 'desktop-chat.mjs']) writeFileSync(join(scripts, name), '')
+  const module = join(scripts, 'desktop_claude_wake.py')
+  writeFileSync(module, 'raise ImportError("invalid runtime")')
+  const cwd = join(root, 'project')
+  mkdirSync(cwd)
+  const binding = saveDesktopBinding({ dataDir: join(root, 'state'), baseUrl: 'http://127.0.0.1:4317', repoRoot: root,
+    result: { endpoint: { id: 'endpoint-test', nativeId: 'native-id', surface: 'claude', cwd, hostId: 'local' }, key: 'private-test-key' } })
+  assert.throws(() => installClaudeHooks(binding, { python }), /无法导入 desktop_claude_wake/u)
+  assert.equal(existsSync(join(cwd, '.claude')), false)
+  writeFileSync(module, readFileSync(new URL('./desktop_claude_wake.py', import.meta.url)))
+  installClaudeHooks(binding, { python })
+  const control = JSON.parse(readFileSync(join(binding.directory, '.peer-mailbox/wake-control.json'), 'utf8'))
+  assert.equal(control.session_id, binding.endpoint.nativeId)
+  assert.ok(control.inbox_command.includes(binding.file))
 })
-

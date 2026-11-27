@@ -12,6 +12,7 @@ import type {
 } from '@trident/protocol'
 import type { EventBus } from './event-bus.js'
 import type { Logger } from './logger.js'
+import { withOpener } from './registry.js'
 import type { Hub } from './registry.js'
 import type { SessionStore } from './session-store.js'
 import { renderTemplate } from './template.js'
@@ -24,10 +25,16 @@ export type OrchestratorOptions = {
   logger: Logger
 }
 
+/** Who asked for the work; sessions it opens carry the matching `opened-by:` tag. */
+export type OrchestrationOrigin = { openedBy?: string | null }
+
+const openerTags = (origin?: OrchestrationOrigin): { tags?: string[] } =>
+  origin?.openedBy ? { tags: withOpener([], origin.openedBy) } : {}
+
 /** Coordinates work across Trident sessions and persists pipeline progress. */
 export interface Orchestrator {
-  relay(req: RelayRequest): Promise<RelayResult>
-  broadcast(req: BroadcastRequest): Promise<BroadcastResult>
+  relay(req: RelayRequest, origin?: OrchestrationOrigin): Promise<RelayResult>
+  broadcast(req: BroadcastRequest, origin?: OrchestrationOrigin): Promise<BroadcastResult>
   savePipeline(
     spec: Omit<PipelineSpec, 'id' | 'createdAt'> & { id?: string },
   ): PipelineSpec
@@ -35,6 +42,7 @@ export interface Orchestrator {
     pipelineId: string,
     vars: Record<string, string>,
     signal?: AbortSignal,
+    origin?: OrchestrationOrigin,
   ): Promise<PipelineRun>
   getRun(runId: string): PipelineRun | null
   cancelRun(runId: string): void
@@ -129,6 +137,7 @@ export function createOrchestrator(opts: OrchestratorOptions): Orchestrator {
     selectedPipelineId: string,
     vars: Record<string, string>,
     signal?: AbortSignal,
+    origin?: OrchestrationOrigin,
   ): Promise<PipelineRun> => {
       const spec = opts.store.getPipeline(selectedPipelineId)
       if (!spec) {
@@ -187,6 +196,7 @@ export function createOrchestrator(opts: OrchestratorOptions): Orchestrator {
               const session = await opts.hub.createSession(step.agentId, {
                 cwd: step.cwd ?? vars.cwd ?? process.cwd(),
                 model: step.model,
+                ...openerTags(origin),
               })
               sessionId = session.id
               sessions.set(step.agentId, sessionId)
@@ -284,7 +294,7 @@ export function createOrchestrator(opts: OrchestratorOptions): Orchestrator {
   }
 
   return {
-    async relay(req) {
+    async relay(req, origin) {
       assertAccepting('a relay')
       const source = opts.store.getSession(req.fromSessionId)
       if (!source) {
@@ -318,6 +328,7 @@ export function createOrchestrator(opts: OrchestratorOptions): Orchestrator {
         const target = await opts.hub.createSession(req.toAgentId!, {
           cwd: req.cwd ?? source.cwd,
           title: `转交自 ${agentLabel}`,
+          ...openerTags(origin),
         })
         targetSessionId = target.id
       }
@@ -365,7 +376,7 @@ export function createOrchestrator(opts: OrchestratorOptions): Orchestrator {
       return result
     },
 
-    async broadcast(req) {
+    async broadcast(req, origin) {
       assertAccepting('a broadcast')
       const excerpt = titleExcerpt(req.text)
       const sessionIds: (string | undefined)[] = []
@@ -375,6 +386,7 @@ export function createOrchestrator(opts: OrchestratorOptions): Orchestrator {
           cwd: req.cwd,
           ...(model === undefined ? {} : { model }),
           ...(excerpt === null ? {} : { title: `广播 · ${excerpt}` }),
+          ...openerTags(origin),
         })
         sessionIds[index] = session.id
 
@@ -422,7 +434,7 @@ export function createOrchestrator(opts: OrchestratorOptions): Orchestrator {
       return opts.store.savePipeline(saved)
     },
 
-    runPipeline(selectedPipelineId, vars, signal) {
+    runPipeline(selectedPipelineId, vars, signal, origin) {
       // Admission closes before `dispose()` snapshots the pending set; otherwise
       // a request already inside the HTTP layer could start a run that shutdown
       // never learns about and never waits for.
@@ -433,7 +445,7 @@ export function createOrchestrator(opts: OrchestratorOptions): Orchestrator {
       }
       // Registered so `dispose()` can wait for the run's final persistence
       // instead of racing `store.close()`.
-      const promise = executeRun(selectedPipelineId, vars, signal)
+      const promise = executeRun(selectedPipelineId, vars, signal, origin)
       running.add(promise)
       void promise.catch(() => undefined).finally(() => running.delete(promise))
       return promise

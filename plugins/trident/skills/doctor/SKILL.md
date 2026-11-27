@@ -13,7 +13,9 @@ disable-model-invocation: true
 1. Hub 服务：运行 `node "<Trident>/scripts/hub-service.mjs" status`。服务还没装时，在 Trident 仓库目录执行 `npm run hub -- install`；装了但没在运行时，执行 `npm run hub -- start`。
 2. Codex：运行 `codex --version`。找不到命令时，安装并完成 Codex 登录后重试。
 3. 当前项目组织图：调用 `trident_org`。没有 `trident.org.json` 时，运行 `/trident:init`；配置报错时，按错误位置修正该文件。
-4. Antigravity：只在组织图里 agy 是 `active: true` 时检查，默认不启用时跳过。运行 `agy --version`；hub 必须以 `TRIDENT_ANTIGRAVITY=1` 启动，否则 hub 不会驱动 agy。顺带提醒：Google 的 Antigravity FAQ 说消费者套餐不支持被第三方应用驱动。
+4. Antigravity：运行 `node "<Trident>/scripts/doctor.mjs"` 检查是否可开启满血模式，以及启用后的专用 HOME 登录状态。若组织图中的 agy 为 `active: true`，核对 doctor 是否显示 agy 已启用。若 hub 开关未启用，说明当前组织图与 hub 配置不一致，并告知用户可在本人确认风险后运行 `npm run hub -- install --full`。
 5. Git 忽略规则：确认当前项目的 `.gitignore` 忽略 `.trident/`。没有时添加这一行，避免任务运行产物进入版本控制。
 
 没有发现问题时，明确说明检查通过。
+
+只有用户明确要求满血模式时才使用 `--full`。请让用户本人确认 Google 条款风险，不得代输确认语或自行添加 `--i-understand-antigravity-risk`。

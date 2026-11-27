@@ -29,10 +29,47 @@ import { createEventBus } from './event-bus.js'
 import { createLogger } from './logger.js'
 import { mockDescriptor } from './mock-adapter.js'
 import { createOrchestrator, turnFailure } from './orchestrator.js'
-import { createHub, mergeObservedFailure, stallHint } from './registry.js'
+import { createHub, mergeObservedFailure, normalizeSessionTags, stallHint, withOpener } from './registry.js'
 import type { Hub } from './registry.js'
 import { createSessionStore } from './session-store.js'
 import { FAKE_AGENT_WAIT_MS, freshStore, createTestHub, seedSession } from './test-support.js'
+
+describe('prompt images', () => {
+  it('rejects invalid or unsupported images before appending a turn', { timeout: FAKE_AGENT_WAIT_MS }, async () => {
+    const agy = defaultDescriptors('/tmp').find((descriptor) => descriptor.id === 'agy')!
+    const { hub, store } = createTestHub([mockDescriptor, agy], { healthRefreshMs: 0 })
+    try {
+      const record = await hub.createSession(mockDescriptor.id, { cwd: '/tmp' }, AbortSignal.timeout(FAKE_AGENT_WAIT_MS))
+      const before = hub.events(record.id).length
+      const png = { mimeType: 'image/png', data: 'AQ==' }
+      const bad = (message: RegExp) => (error: unknown) =>
+        error instanceof TridentError && error.code === 'bad_request' && message.test(error.message)
+      await assert.rejects(hub.prompt(record.id, '  '), bad(/文字.*图片/))
+      await assert.rejects(hub.prompt(record.id, '', { images: [] }), bad(/文字.*图片/))
+      await assert.rejects(hub.prompt(record.id, '', { images: Array(7).fill(png) }), bad(/第 7 张.*6 张/))
+      await assert.rejects(hub.prompt(record.id, '', { images: [png, { ...png, mimeType: 'image/svg+xml' }] }), bad(/第 2 张.*格式/))
+      for (const data of ['', 'a?', 'AQ==\n', 'data:image/png;base64,AQ==', 'Q===']) {
+        await assert.rejects(hub.prompt(record.id, '', { images: [png, { ...png, data }] }), bad(/第 2 张.*base64/))
+      }
+      const oversized = Buffer.alloc(5_000_001).toString('base64')
+      await assert.rejects(hub.prompt(record.id, '', { images: [{ ...png, data: oversized }] }), bad(/第 1 张.*5 MB/))
+      const maxSize = Buffer.alloc(5_000_000).toString('base64')
+      await assert.rejects(hub.prompt(record.id, 'caption', { images: [{ ...png, data: maxSize }] }), (error: unknown) =>
+        error instanceof TridentError && error.code === 'not_supported'
+        && error.message.includes(mockDescriptor.label) && error.message.includes('暂不收图'))
+      assert.equal(hub.events(record.id).length, before)
+
+      const agySession = store.createSession({
+        ...record, id: 'ses_agy_images', externalId: 'agy_images', agentId: agy.id,
+      })
+      await assert.rejects(hub.prompt(agySession.id, 'caption', { images: [png] }), { code: 'not_supported' })
+      assert.deepEqual(hub.events(agySession.id), [])
+    } finally {
+      await hub.dispose()
+      store.close()
+    }
+  })
+})
 
 describe('authentication failures', () => {
   it('keeps GLM key contents out of descriptors and loads only nonempty key files', () => {
@@ -375,6 +412,43 @@ describe('stall notices', () => {
     assert.match(stallHint(codex, null) ?? '', /用量额度/)
     assert.match(stallHint(dsh, null) ?? '', /API key/)
     assert.equal(stallHint(mockDescriptor, null), null)
+  })
+
+  it('gives every running turn a full stall window after a missed wake check', { timeout: 5_000 }, async (t) => {
+    const stallMs = 420_000
+    let wall = 1_000
+    let interval = 0
+    let check: (() => void) | undefined
+    const options = { stallWarnMs: 60_000, stallClock: {
+      now: () => wall,
+      every(ms: number, tick: () => void) {
+        interval = ms
+        check = tick
+        return () => { check = undefined }
+      },
+    } }
+    const { hub, store } = createTestHub([mockDescriptor], options)
+    t.after(async () => { await hub.dispose(); store.close() })
+    const sessions = await Promise.all([1, 2].map(() => hub.createSession('mock', { cwd: '/tmp' })))
+    for (const session of sessions) await hub.prompt(session.id, '[stall]')
+    assert.ok(check)
+    assert.ok(interval > 0)
+    const advanceAwake = (ms: number): void => {
+      const end = wall + ms
+      while (wall < end) {
+        wall = Math.min(wall + interval, end)
+        check!()
+      }
+    }
+    const notices = (id: string) => hub.events(id).filter(event => event.kind === 'turn.stall').map(event => event.idleMs)
+    advanceAwake(60_000)
+    wall += 17 * 60_000
+    check()
+    for (const { id } of sessions) assert.deepEqual(notices(id), [60_000])
+    advanceAwake(stallMs - 1)
+    for (const { id } of sessions) assert.deepEqual(notices(id), [60_000, 60_000, 120_000, 180_000, 240_000, 300_000, 360_000])
+    advanceAwake(1)
+    for (const { id } of sessions) assert.equal(notices(id).at(-1), stallMs)
   })
 
   it('repeats notices for a silent mock turn without treating its own notices as progress', async (t) => {
@@ -998,6 +1072,64 @@ describe('hub models and session titles', () => {
       await hub.dispose()
       reopenedStore.close()
     }
+  })
+
+  it('tags broadcast sessions with the opener it is given, and none without one', async () => {
+    const { bus, hub, logger, store } = createTestHub([mockDescriptor])
+    const orchestrator = createOrchestrator({ hub, store, bus, logger })
+    const opened = await orchestrator.broadcast({ text: 'hi', agentIds: ['mock'], cwd: '/tmp', wait: true }, { openedBy: 'claude' })
+    const plain = await orchestrator.broadcast({ text: 'hi', agentIds: ['mock'], cwd: '/tmp', wait: true })
+    assert.deepEqual(hub.session(opened.results[0]!.sessionId).tags, ['opened-by:claude'])
+    assert.deepEqual(hub.session(plain.results[0]!.sessionId).tags, [])
+
+    await orchestrator.dispose()
+    await hub.dispose()
+    store.close()
+  })
+
+  it('tags the session a relay opens with the opener it is given', async () => {
+    const { bus, hub, logger, store } = createTestHub([mockDescriptor])
+    const orchestrator = createOrchestrator({ hub, store, bus, logger })
+    const source = await orchestrator.broadcast({ text: 'hi', agentIds: ['mock'], cwd: '/tmp', wait: true })
+    const relayed = await orchestrator.relay(
+      { fromSessionId: source.results[0]!.sessionId, toAgentId: 'mock', wait: true },
+      { openedBy: 'owner' },
+    )
+    assert.deepEqual(hub.session(relayed.toSessionId).tags, ['opened-by:owner'])
+
+    await orchestrator.dispose()
+    await hub.dispose()
+    store.close()
+  })
+
+  it('follows session.created with the tags, which that event cannot carry', async () => {
+    const { hub, store } = createTestHub([mockDescriptor])
+    const tagged = await hub.createSession('mock', { cwd: '/tmp', tags: ['opened-by:owner'] })
+    const plain = await hub.createSession('mock', { cwd: '/tmp' })
+    const events = (id: string) => store.listEvents(id).map(({ seq: _seq, ts: _ts, ...event }) => event)
+    assert.deepEqual(events(tagged.id).slice(0, 2).map((event) => event.kind), ['session.created', 'session.updated'])
+    assert.deepEqual(events(tagged.id)[1], { kind: 'session.updated', sessionId: tagged.id, patch: { tags: ['opened-by:owner'] } })
+    assert.ok(!events(plain.id).some((event) => event.kind === 'session.updated' && 'tags' in event.patch))
+
+    await hub.dispose()
+    store.close()
+  })
+
+  it('keeps the opener tag outside the caller\'s tag allowance', () => {
+    const twenty = Array.from({ length: 20 }, (_, index) => `tag-${index}`)
+    assert.equal(normalizeSessionTags([...twenty, 'opened-by:owner']).length, 21)
+    assert.throws(() => normalizeSessionTags([...twenty, 'tag-20', 'opened-by:owner']), /最多只能有 20 个/)
+    const longOpener = `opened-by:${'a'.repeat(40)}`
+    assert.deepEqual(normalizeSessionTags([longOpener]), [longOpener])
+    assert.throws(() => normalizeSessionTags(['x'.repeat(41)]), /不能超过 40/)
+    // Only one opener is exempt: a second one counts and is held to the length cap.
+    assert.throws(() => normalizeSessionTags([...twenty, 'opened-by:owner', 'opened-by:codex']), /最多只能有 20 个/)
+    assert.throws(() => normalizeSessionTags(['opened-by:owner', longOpener]), /不能超过 40/)
+  })
+
+  it('withOpener replaces every claimed opener with the one the hub vouches for', () => {
+    assert.deepEqual(withOpener(['a', 'opened-by:owner', ' opened-by:x '], 'codex'), ['a', 'opened-by:codex'])
+    assert.deepEqual(withOpener(['opened-by:owner', 'b'], null), ['b'])
   })
 
   it('caps a broadcast title at its prefix, 20 characters, and an ellipsis', async () => {

@@ -3,8 +3,8 @@
  * `npm run doctor` — one screen that answers "what is missing and what do I type
  * to fix it". Never prompts, never blocks longer than a few seconds per check.
  */
-import { execFile, spawnSync } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { execFile } from 'node:child_process'
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -24,10 +24,27 @@ const ok = (m, extra) => console.log(`${g('✓')} ${m}${extra ? d('  ' + extra) 
 const warn = (m, fix) => { console.log(`${y('!')} ${m}`); if (fix) console.log(`    ${d('→')} ${fix}`) }
 const bad = (m, fix) => { console.log(`${r('✗')} ${m}`); if (fix) console.log(`    ${d('→')} ${fix}`) }
 
-const read = (p) => { try { return readFileSync(p, 'utf8') } catch { return '' } }
+const CLI_TIMEOUT_MS = 2_000
+
+function read(path) {
+  try {
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK)
+    try {
+      return fstatSync(fd).isFile() ? readFileSync(fd, 'utf8') : ''
+    } finally {
+      closeSync(fd)
+    }
+  } catch {
+    return ''
+  }
+}
+
+function probeCli(bin, args, env = process.env) {
+  return exec(bin, args, { env, timeout: CLI_TIMEOUT_MS, killSignal: 'SIGKILL', windowsHide: true })
+}
 async function version(bin, args = ['--version']) {
   try {
-    const { stdout } = await exec(bin, args, { timeout: 5000, windowsHide: true })
+    const { stdout } = await probeCli(bin, args)
     return stdout.trim().split('\n')[0].trim()
   } catch { return null }
 }
@@ -60,7 +77,9 @@ for (const [pkg, entry] of [
 // ── agents ──────────────────────────────────────────────────────────────────
 console.log(b('\nAgent'))
 
-const claudeV = await version('claude')
+const [claudeV, codexV, agyV] = await Promise.all([
+  version('claude'), version('codex'), version('agy'),
+])
 if (!claudeV) bad('claude 未安装', '装 Claude Code CLI')
 else {
   ok(`claude ${claudeV}`)
@@ -74,8 +93,13 @@ else {
   for (const key of Object.keys(claudeEnv)) if (key.startsWith('CLAUDE')) delete claudeEnv[key]
   let reported = null
   try {
-    const out = spawnSync('claude', ['auth', 'status'], { encoding: 'utf8', env: claudeEnv, timeout: 10_000 }).stdout
-    const parsed = JSON.parse(out ?? '')
+    const { stdout } = await probeCli('claude', ['auth', 'status'], claudeEnv).catch((error) => {
+      if (error.code === 1 && !error.killed && !error.signal && typeof error.stdout === 'string') {
+        return { stdout: error.stdout }
+      }
+      throw error
+    })
+    const parsed = JSON.parse(stdout)
     if (typeof parsed?.loggedIn === 'boolean') reported = parsed.loggedIn
   } catch {
     // Old CLI without the subcommand; fall through to the file heuristic.
@@ -99,7 +123,6 @@ else {
   }
 }
 
-const codexV = await version('codex')
 if (!codexV) bad('codex 未安装', '装 Codex CLI')
 else {
   ok(`codex ${codexV}`)
@@ -110,26 +133,42 @@ else {
 
 // Optional: Google's Antigravity FAQ says consumer plans may not be driven by third-party apps, so
 // agy only matters when the hub runs with TRIDENT_ANTIGRAVITY=1, read from the service's own plist.
-let agyOn = process.env.TRIDENT_ANTIGRAVITY === '1'
+const plist = read(join(homedir(), 'Library', 'LaunchAgents', 'com.trident.hub.plist'))
+let hubEnv = process.env
+let fullMode
 try {
-  const plist = read(join(homedir(), 'Library', 'LaunchAgents', 'com.trident.hub.plist'))
-  if (plist) agyOn = (await import('./hub-service.mjs')).parsePlistEnvironment(plist).TRIDENT_ANTIGRAVITY === '1'
-} catch { /* an unreadable plist leaves the shell's value */ }
-const agyV = await version('agy')
-if (!agyOn) ok(`agy 未启用（可选；hub 没有 TRIDENT_ANTIGRAVITY=1）${agyV ? `，已安装 ${agyV}` : ''}`)
-else if (!agyV) bad('hub 启用了 agy，但找不到 agy 命令', '安装 Antigravity CLI，或去掉 TRIDENT_ANTIGRAVITY=1 后重装 hub 服务')
-else {
-  ok(`agy ${agyV}（已启用）`)
-  console.log(`    ${d('注意：')}Google 的 Antigravity FAQ 说，消费者套餐（Google AI Pro/Ultra）不支持被第三方应用驱动，用个人订阅启用它可能违反服务条款。`)
-  // Trident copies a login file into each sandbox; a keychain-only login is invisible there.
-  const loginFile = [
-    join(homedir(), '.trident', 'agy-login', '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
-    join(homedir(), '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
-  ].find((file) => existsSync(file))
-  loginFile
-    ? ok('  Antigravity 登录文件已就绪', loginFile)
-    : warn('  没找到 Antigravity 的登录文件，Trident 的沙箱用不了 agy',
-        'mkdir -p -m 700 ~/.trident/agy-login && HOME=~/.trident/agy-login agy —— 用 Google 账号登录后退出')
+  const { parsePlistEnvironment } = await import('./hub-service.mjs')
+  fullMode = await import('./antigravity-risk.mjs')
+  if (plist) hubEnv = parsePlistEnvironment(plist)
+} catch {
+  warn('暂时无法检查满血模式', '请先运行 npm install && npm run build')
+}
+const agyOn = hubEnv.TRIDENT_ANTIGRAVITY === '1'
+if (!agyOn) {
+  ok(`agy 未启用（可选；hub 没有 TRIDENT_ANTIGRAVITY=1）${agyV ? `，已安装 ${agyV}` : ''}`)
+  if (fullMode && claudeV && codexV && agyV) {
+    warn('三个员工都已安装，可以开启满血模式。启用前需由你本人确认 Google 条款风险。',
+      'node scripts/init-project.mjs <项目目录> --full\n    npm run hub -- install --full')
+  }
+} else {
+  if (agyV) ok(`agy ${agyV}（已启用）`)
+  else bad('hub 启用了 agy，但找不到 agy 命令', '安装 Antigravity CLI，或运行 npm run hub -- install --no-full')
+  warn('Google AI Pro/Ultra 不支持由第三方应用驱动 agy，使用可能导致账号被暂停。', 'https://antigravity.google/docs/faq')
+  if (fullMode) {
+    const home = homedir()
+    const loginHome = fullMode.antigravityLoginHome(home)
+    try {
+      if (await fullMode.hasAntigravityLogin(home)) {
+        ok('  Antigravity 专用 HOME 登录文件已就绪')
+      } else {
+        bad('  Antigravity 专用 HOME 尚未登录', fullMode.antigravityLoginCommand(home))
+        process.exitCode = 1
+      }
+    } catch (error) {
+      bad(`  无法检查 Antigravity 专用 HOME ${loginHome}`, error.message)
+      process.exitCode = 1
+    }
+  }
 }
 
 // ── MCP registration ────────────────────────────────────────────────────────

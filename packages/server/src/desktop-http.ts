@@ -1,17 +1,17 @@
-import type { IncomingMessage } from 'node:http'
-import { handleDesktopMcp } from './desktop-mcp-http.js'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import { endDesktopReply, handleDesktopMcp } from './desktop-mcp-http.js'
 import { decodePathPart, readJsonBody } from './http.js'
 import { TridentError } from '@trident/protocol'
 import type { DesktopEndpoint, DesktopMessenger, DesktopSend } from '@trident/core'
 
 /** Minimal response boundary shared by REST and the MCP transport adapter. */
-export type DesktopReply = { writeHead: (status: number, headers: Record<string, string | number>) => unknown; end: (body: string) => unknown }
+export type DesktopReply = Partial<Pick<ServerResponse, 'once' | 'off' | 'destroyed'>> & { writeHead: (status: number, headers: Record<string, string | number>) => unknown; end: (body: string) => unknown }
 
 const reject = (message: string): never => { throw new TridentError('forbidden', message) }
-const send = (res: DesktopReply, value: unknown, headers: Record<string, string> = {}): void => {
+const send = (res: DesktopReply, value: unknown, headers: Record<string, string> = {}, onFinish?: () => void): void => {
   const body = JSON.stringify(value)
   res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body), 'Cache-Control': 'no-store', ...headers })
-  res.end(body)
+  endDesktopReply(res, body, onFinish)
 }
 const readBodyObject = async (req: IncomingMessage, res: DesktopReply, signal: AbortSignal): Promise<Record<string, unknown> | null> => {
   const result = await readJsonBody(req, signal, { requireJsonContentType: false })
@@ -132,8 +132,15 @@ export async function handleDesktopRoute(opts: {
     return true
   }
   if (method === 'GET' && path === '/inbox') {
-    const batch = store.inboxBatch(endpointId(url.searchParams.get('endpoint') ?? undefined))
-    send(res, batch.messages, { 'X-Trident-Inbox-More': String(batch.more) })
+    const id = endpointId(url.searchParams.get('endpoint') ?? undefined)
+    const headers = { 'X-Trident-Inbox-More': 'false' }
+    // HubClient exposes JSON bodies. The bridge opts into a copy of the same header on this single read.
+    const envelope = actor && url.searchParams.get('view') === 'stdio'
+      ? { surface: actor.surface, headers, messages: [] } : undefined
+    const bytes = envelope && Buffer.byteLength(JSON.stringify(envelope))
+    const batch = actor ? messenger.readInbox(id, bytes) : { ...store.inboxBatch(id), onFinish: undefined }
+    headers['X-Trident-Inbox-More'] = String(batch.more)
+    send(res, envelope ? { ...envelope, messages: batch.messages } : batch.messages, headers, batch.onFinish)
     return true
   }
   if (method === 'POST' && path === '/send') {

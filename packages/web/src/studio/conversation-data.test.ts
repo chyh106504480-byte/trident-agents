@@ -203,7 +203,7 @@ test('switchableModels merges the in-use model without duplicating', () => {
 
 const session = (id: string, patch: Partial<SessionRecord> = {}): SessionRecord => ({
   id, agentId: 'claude', externalId: null, cwd: '/w', title: '新话题', status: 'idle', model: null,
-  createdAt: 1, updatedAt: 1, lastStopReason: null, error: null, tags: [], ...patch,
+  createdAt: 1, updatedAt: 1, lastStopReason: null, error: null, tags: ['opened-by:owner'], ...patch,
 })
 
 test('findReusableEmptyTopic picks only untouched default topics of that employee', () => {
@@ -213,7 +213,10 @@ test('findReusableEmptyTopic picks only untouched default topics of that employe
   assert.equal(findReusableEmptyTopic([session('a', { lastStopReason: 'end_turn' })], {}, 'claude'), null)
   assert.equal(findReusableEmptyTopic([session('a', { status: 'running' })], {}, 'claude'), null)
   assert.equal(findReusableEmptyTopic([session('a')], { a: [{ kind: 'message', role: 'user' }] }, 'claude'), null)
-  assert.equal(findReusableEmptyTopic([session('a', { tags: ['archived'] })], {}, 'claude'), null)
+  assert.equal(findReusableEmptyTopic([session('a', { tags: ['opened-by:owner', 'archived'] })], {}, 'claude'), null)
+  // someone else's empty topic stays folded rather than being reused in front of the owner
+  assert.equal(findReusableEmptyTopic([session('a', { tags: ['opened-by:codex'] })], {}, 'claude'), null)
+  assert.equal(findReusableEmptyTopic([session('a', { tags: [] })], {}, 'claude'), null)
   // newest wins when several are empty
   assert.equal(findReusableEmptyTopic([session('a', { updatedAt: 1 }), session('b', { updatedAt: 5 })], {}, 'claude'), 'b')
 })

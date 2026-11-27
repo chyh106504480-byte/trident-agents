@@ -74,6 +74,8 @@ export type AgentDescriptor = {
   id: AgentId
   kind: AgentKind
   label: string
+  /** Defaults to false. */
+  acceptsImages?: boolean
   transport: TransportKind
   /** shell command + args used to start the backing process */
   command: string
@@ -123,6 +125,20 @@ export type SessionRecord = {
 }
 ```
 
+**Opener tag.** The hub, not the caller, records who opened a session: one `opened-by:owner`
+tag when the request came from the owner (no caller header), or `opened-by:<agentId>` when an
+agent asked through its MCP bridge. `POST /api/sessions`, and relays, broadcasts and pipeline
+runs that open a new session, add it (a relay into an existing session leaves that session's
+opener alone); any `opened-by:` tag a request supplies is dropped first, and `PATCH` keeps the
+recorded one whatever tags it is given, so a caller cannot claim another opener through tags.
+The opener is only as good as the caller identity: a bearer request without a caller header is
+the owner (§6.2). The tag is outside the caller's allowance of 20 tags of up to 40 characters. Task sessions are tagged `task:<id>` instead and carry no opener. Sessions stored
+before this tag existed have none. The Studio roster lists only `opened-by:owner` sessions under
+each employee and folds the employee's other visible sessions into a collapsed 「其他会话」 list;
+task and archived sessions stay out of the roster as before. Because the
+`session.created` event has no tags field, the hub follows it at once with a `session.updated`
+whose patch is the new session's tags whenever there are any.
+
 **Working directory rule.** `hub.createSession` checks `cwd` before the adapter is started
 or told anything (`assertSafeWorkingDirectory` in `@trident/core/workspace-guard`), and the
 session records — and the agent is given — the canonical path. The check runs again every
@@ -162,7 +178,7 @@ store, starting at 1.
 ```ts
 export type ContentBlock =
   | { type: 'text'; text: string }
-  | { type: 'image'; mimeType: string; dataUri: string }
+  | { type: 'image'; mimeType: string; data: string }
   | { type: 'resource_link'; name: string; uri: string }
 
 export type ToolStatus = 'pending' | 'in_progress' | 'completed' | 'failed'
@@ -445,8 +461,8 @@ listed paths: anything else on the machine stays readable, as it does for Codex.
 `<project>/.trident/runs/<taskId>/agy/<sessionId>` for a task session (`task:<id>` tag, the
 project found the way Gemini finds it), `<project>/.trident/runs/sessions/agy/<sessionId>`
 otherwise — with `home/`, `tmp/` and `cache/` (mode 0700, no symbolic links on the path).
-The child environment is only `PATH`, `HOME=<state>/home`, `TMPDIR=<state>/tmp`,
-`XDG_CACHE_HOME=<state>/cache`, `CODEX_HOME` (removed again by `env -u`), `LANG` when set,
+The child environment is only `PATH`, `HOME=<state>/home`, `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`,
+`TMPDIR=<state>/tmp`, `XDG_CACHE_HOME=<state>/cache`, `CODEX_HOME` (removed again by `env -u`), `LANG` when set,
 and the proxy variables of `PROXY_VARIABLES` without credentials in them. Nothing else from
 the hub's environment passes, in particular no `GEMINI_API_KEY`, `GOOGLE_*` or ADC.
 
@@ -456,8 +472,14 @@ same relative path under the session `HOME`, agy signs in and refreshes it in pl
 1.5.11 the everyday login lives in the macOS keychain instead, which a sandboxed turn cannot
 reach, and the sandbox is never given keychain access (any model-run command could then read
 whatever `/usr/bin/security` can). So Trident keeps its **own** file login: the user runs agy
-once with `HOME=~/.trident/agy-login`, where agy finds no keychain and stores the token as a
-file. The source is the first non-empty regular file (judged by `lstat` alone, never opened
+once with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true HOME=~/.trident/agy-login`, and agy stores the
+token as a file. Every agy process Trident starts (`agy models`, `/usage` and turns) gets
+`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true` too (built by `antigravityEnv()`), so a refreshed token is
+written back to the file without agy trying the keychain first. Without it, agy 1.5.16 tried the
+keychain on each save: in the sandbox every try failed before agy fell back to the file, and the
+system log showed keychain errors and SecurityAgent launches. The switch only reaches the processes
+Trident starts; the hub's own environment and agy run by hand keep agy's default.
+The source is the first non-empty regular file (judged by `lstat` alone, never opened
 for the check) among `~/.trident/agy-login/.gemini/antigravity-cli/antigravity-oauth-token`
 and `~/.gemini/antigravity-cli/antigravity-oauth-token` (agy before 1.5.11); the health probe
 uses the same search, so it reports a login exactly when the copy finds a source by the same
@@ -504,7 +526,7 @@ record, so a hub restart keeps the conversation, the access and the sandbox prof
 `--continue`. `setModel` and `setEffort` apply from the next turn.
 
 **Models and efforts.** `agy models` (lines `<id>\t<label>`, run outside the sandbox with
-the **host login HOME**, 30 s timeout: `~/.trident/agy-login` when the login search above picks
+the **host login HOME** and the file-store switch above, 30 s timeout: `~/.trident/agy-login` when the login search above picks
 Trident's own file, otherwise the hub's own `HOME`, so the catalog and the quota below describe
 the account turns run on) lists every model once per effort level, with the level
 baked into the id: `claude-opus-5-5-high` is labelled `Claude Opus 5.5 (High)`. Trident
@@ -603,7 +625,7 @@ false when it does not; a keychain-only login
 deliberately counts as not logged in, and `agy models` is not asked (too slow for the probe,
 and it uses the network). Remedies: install — `安装 Antigravity CLI（agy），确认
 ~/.local/bin/agy 在 PATH 上`; login — `ANTIGRAVITY_LOGIN_REMEDY`, which explains the keychain
-and gives `mkdir -p -m 700 ~/.trident/agy-login && HOME=~/.trident/agy-login agy`. `Eligibility check failed` is reported as an ordinary
+and gives `mkdir -p -m 700 ~/.trident/agy-login && AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true HOME=~/.trident/agy-login agy`. `Eligibility check failed` is reported as an ordinary
 `agent_error`, never as a quota signal.
 
 ### 2.4 `SessionStore`
@@ -674,7 +696,7 @@ POST   /api/sessions                    → { agentId, cwd, model?, effort?, tit
 GET    /api/sessions/:id                → SessionRecord
 PATCH  /api/sessions/:id                → { title } → SessionRecord   (rename; survives the first prompt)
 GET    /api/sessions/:id/events?since=  → StoredEvent[]
-POST   /api/sessions/:id/prompt         → { text } → 202 { promptId }
+POST   /api/sessions/:id/prompt         → { text, images?, wait?, timeoutMs? } → 202 { promptId } (200 with the reply when wait)
 POST   /api/sessions/:id/cancel         → 204
 POST   /api/sessions/:id/permission     → { requestId, optionId } → 204
 POST   /api/sessions/:id/close          → 204   (stop work, keep the transcript)
@@ -695,6 +717,27 @@ GET    /api/tasks …                     → the task routes                   
 GET    /                                → the built web UI
 WS     /ws                              → { type:'event', event: StoredEvent } stream
 ```
+
+The hub accepts text, images, or both. The hub stores the same content it sends:
+nonblank text first, then image blocks in attachment order. Session titles use text only.
+Each image carries its declared MIME type (image/png, image/jpeg, image/webp or image/gif)
+and raw base64 data. The hub accepts up to six images of up to 5 MB (5,000,000 bytes)
+decoded each. Invalid input throws `bad_request` with the offending image number and
+reason where applicable. An agent must declare `acceptsImages: true` to receive an
+image, otherwise the hub throws `not_supported`.
+
+The HTTP session prompt route takes optional `images` (an `ImageInput[]`) and passes
+them, unfiltered, to `Hub.prompt` or `Hub.promptAndWait`; the hub alone validates them.
+Only this route raises the body limit, to 44 MiB, enough for six base64 images plus
+JSON overhead; every other route that reads a JSON body keeps the shared 4 MiB limit.
+Invalid input answers 400, an agent that does not accept images 501, and an oversized
+body 413 with a Chinese message and `Connection: close`. A client that pipelines
+requests on one connection may lose an earlier pending response when an oversized
+prompt is cut off; browsers and Node's HTTP client do not pipeline.
+
+MCP `trident_prompt`, relay, broadcast, pipelines, task assignment and shared Claude
+parked prompts accept text only. When Studio adds image attachments, it will report
+“暂存只支持文字” if a draft with images is parked and keep its attachments.
 
 Every `/api/` request may carry `X-Trident-Caller: <agentId>`; which calls a caller may
 make is §6.2.
@@ -736,8 +779,22 @@ Auth: a random token minted at boot, written to `<dataDir>/token`, required as
 `Authorization: Bearer <token>` **or** `?token=` on the WS upgrade. Loopback-only bind.
 The UI receives the token by having it inlined into `index.html` at serve time, together with
 the port and the OS login name (`owner`, empty when unavailable), which the roster shows as the
-boss's name. Once listening, every boot also atomically writes the checkout's absolute path
-to `<dataDir>/repo-root` for the Claude Code plugin (§9).
+boss's name. Because `/` and the SPA fallback carry that bearer token in HTML, two request
+boundaries protect it against cross-origin reads from other local servers and DNS rebinding:
+every HTTP request (before CORS, `OPTIONS` or any route) and every WebSocket upgrade (before
+checking the token) must present `Host` as `localhost`, an IPv4 loopback literal (`127.x.x.x`)
+or `[::1]`, followed by `:<port>` (hostname case-insensitive, `<port>` from
+`req.socket.localPort`; the port may be omitted only when it is 80, as browsers drop it). IP
+literals are safe here because a rebinding page's `Host` is always the attacker's name. Otherwise
+HTTP answers `421` `{"error":{"code":"bad_request","message":"host not allowed"}}` without
+running any route and WS writes `HTTP/1.1 421 Misdirected Request` and destroys the socket;
+and `Access-Control-Allow-*` headers (for `http://127.0.0.1:*` / `http://localhost:*` origins)
+are set only on `/api/` paths — static files, `index.html`, the SPA fallback and non-`/api/`
+`OPTIONS` preflights never carry CORS headers. The Vite dev server (`packages/web`) keeps the
+same boundary: it sets `cors: false` and proxies exactly `^/api/` and `/ws` with
+`changeOrigin`, because its own default CORS would let other localhost pages read the proxied
+responses. Once listening, every boot also atomically
+writes the checkout's absolute path to `<dataDir>/repo-root` for the Claude Code plugin (§9).
 
 ## 4. `@trident/mcp`
 
@@ -1103,13 +1160,23 @@ the worktree and its branch are removed.
   because one that can change it is not a reviewer.
 
 `hubTools: false` matters as much as the sandbox: a worker holding the Trident tools could
-assign work of its own, and one task would grow into an unbounded tree. Codex switches its
-registration named `trident` off for each turn (`-c mcp_servers.trident.enabled=false`),
-and `access: 'read-only'` becomes `--sandbox read-only`. An adapter that cannot guarantee
-an option throws `not_supported`, and the task stops with `agent_error` rather than run
-unprotected. Both options are stored on the session record and applied again when the
-session is resumed after a restart — together with `resumeId`, the runtime's own id for
-resuming, which the Codex adapter reports as soon as the first turn mints its thread id.
+assign work of its own, and one task would grow into an unbounded tree. MCP server
+subprocesses also run outside Codex's local sandbox, so any user-registered server left
+enabled (`github`, `filesystem`, `fetch`, databases, `windows`, …) could bypass read-only
+and no-network limits. On every restricted turn (`access: 'read-only'`, `hubTools: false`,
+or `leadTaskId`), `CodexAdapter` runs one `codex mcp list --json` probe (30 s timeout) and
+passes `-c mcp_servers.<name>.enabled=false` before `exec` for every registered server,
+except `trident`: `trident` is kept with lead overrides on a `leadTaskId` turn (§6.12), kept
+when `access: 'read-only'` and `hubTools` is not `false`, and disabled when
+`hubTools: false`. Any server name that is not a TOML bare key (`^[A-Za-z0-9_-]+$`), or any
+probe failure (timeout, non-zero exit, invalid JSON), fails closed with `not_supported`
+before spawning the turn (stopping a task with `agent_error`), and `access: 'read-only'`
+becomes `--sandbox read-only`. Ordinary (unrestricted) turns do not probe and pass no
+`mcp_servers.*` overrides. An adapter that cannot guarantee an option throws `not_supported`,
+and the task stops with `agent_error` rather than run unprotected. Both options are stored
+on the session record and applied again when the session is resumed after a restart —
+together with `resumeId`, the runtime's own id for resuming, which the Codex adapter reports
+as soon as the first turn mints its thread id.
 
 ### 6.6 The gate
 
@@ -1135,14 +1202,41 @@ skipped command:
    an `error` finding; later commands are skipped and each gets a `warn` finding. Full
    output goes to `runs/<taskId>/gate-c<cycle>-a<attempt>-<commandId>.log`.
 
-   A build or a test runs code the worker wrote, so unless a command sets `sandbox: false`
-   it runs inside the same sandbox as the worker:
-   `codex sandbox -c sandbox_mode=workspace-write -c sandbox_workspace_write.network_access=false -c 'sandbox_workspace_write.writable_roots=[]' -- <argv>`,
-   with the worktree as its working directory — writes only there and in the temp
-   directories, no network. Measured on this repository: `npm run build` passes inside it,
-   and `npm test` passes with two tests skipping themselves because the sandbox forbids
-   listening on 127.0.0.1. A command that has to run sandboxed while `codex` is not
-   available fails the gate rather than running unprotected.
+   A build or test runs worker-written code, and a repair sends its output back to the
+   worker. Every command therefore inherits only these hub environment variables when
+   present: `PATH HOME USER LOGNAME SHELL TMPDIR LANG LC_ALL LC_CTYPE TERM`.
+   A project can set additional variables in its command with `env NAME=value …`.
+
+   Unless the command sets `sandbox: false`, the hub starts `codex sandbox -P trident_gate`
+   in the worktree. The profile extends `:read-only`, disables networking, and grants
+   writes to the canonical worktree, `:tmpdir` and `:slash_tmp`. Explicit read-only
+   entries protect the worktree's `.git`, `.codex`, `.agents` and `.aws`. For a linked
+   checkout they also protect the directory named by `gitdir:` and its shared Git
+   directory named by `commondir`, including when either is in a writable temp root.
+   Symlinked dependencies in the main checkout remain readable and governed by the
+   permissions of the target. The profile denies reads and writes to these paths under the hub
+   user's home, shared with the Antigravity sandbox:
+
+   `.trident`, `.ssh`, `.codex`, `.claude`, `.gemini`, `.dsh`, `.aws`, `.azure`,
+   `.gnupg`, `.kube`, `.docker`, `.config/gh`, `.config/gcloud`, `Library/Keychains`.
+
+   Each sandboxed command gets a private Codex configuration under `~/.trident`
+   (directory mode 0700, file mode 0600). The hub rejects a symlinked state directory
+   and denies access to the canonical private configuration directory. The deny rules
+   cover paths under the original and resolved home and the resolved credential directories.
+   If two entries resolve to the same path, deny takes precedence over read, and read over write.
+   Inside the sandbox, `/usr/bin/env -i`
+   restores the allowlisted environment before executing the project argv, keeping
+   the launcher's `CODEX_HOME` and any Codex-added variables out of the command.
+   The hub removes the private directory after completion, startup failure, timeout,
+   or cancellation. A sandbox startup failure fails the command.
+
+   On macOS the real sandbox tests first check whether Seatbelt allows a second sandbox
+   around `/usr/bin/true`. They report a skip with the reason when macOS denies nesting
+   or access to the Codex executable. A missing Codex installation on an unrestricted
+   host fails the test. The worker/reviewer directory probe also skips when none of its
+   host directories are present and readable. The gate probe uses a temporary home and
+   fictional credentials so it can run on a host with no credential directories.
 
 For lead tasks, the hub additionally synthesizes the defensive finding
 `source: 'rule'`, `id: 'subtasks'` described in §6.12; it does not correspond to an entry
@@ -1748,8 +1842,9 @@ never waits, and explains that the hub resumes the lead. Ordinary authority chec
 
 Codex passes `-c mcp_servers.trident.env.TRIDENT_LEAD_TASK="<taskId>"` among global flags.
 **codex-cli 0.162.1 measured:** this dotted-key override merges into the registered env;
-`TRIDENT_CALLER` and `TRIDENT_URL` remain. A lead requires a successful probe proving the
-registration exists and is enabled; missing/disabled registration or any probe failure
+`TRIDENT_CALLER` and `TRIDENT_URL` remain. The single `codex mcp list --json` probe of §6.5
+both disables every non-`trident` registered MCP server and proves that `trident` exists and
+is enabled without `disabled_reason`; missing/disabled registration or any probe failure
 fails the turn with `agent_error`, never silently skips injection. ACP passes exactly one
 `trident` entry with this env in `mcpServers`; user/project registrations of the same name
 must be disabled or provably replaced for both new and resumed sessions. Duplicate or
@@ -2130,19 +2225,20 @@ non-blank key and a current-user-owned regular file with mode exactly `0600`, op
 without following links. Missing, invalid or ambiguous evidence leaves the conflict.
 
 For Claude, `activity.json` records the native ID, last hook event, busy/idle/offline
-state and native parent identity. `listener.json` holds
+state and native parent identity. The hook timestamps the event at process startup, before waiting for the activity
+lock. Under the lock, a real Stop advances `lastStopAt` only if its event time in
+seconds is newer than the recorded Stop. Later events for that native ID retain it, including SessionEnd.
+`listener.json` holds
 the hook and parent process identities, heartbeat, expiry and listener status.
 `recovery-config.json` pins the Claude identity, workspace, conversation URL and Codex
 maintenance endpoint. `recovery.json` records attempts, outcomes and the next eligible time.
 
-The default legacy root is `~/Documents/Codex/dialogue-pairing`. The hook imports
-`runtime/peer_wake.py` and the `Mailbox` from `runtime/peer_bridge.py` there. Trident does not
-ship that runtime, so the Claude listener is an **experimental** feature: before writing any file,
-`prepare-claude` (`installClaudeHooks` with `initialize`) checks that the Python executable and
-both runtime files exist (`claudeHookMissing`) and, when any is missing, throws a Chinese message
-naming every missing item; nothing else in Trident depends on it. Trident
-uses the endpoint directory as the legacy mailbox workspace, including its
-`.peer-mailbox/wake-control.json` and `wake-state.json` under the same subdirectory.
+The session hook imports the bundled `scripts/desktop_claude_wake.py`. Before writing
+configuration, `prepare-claude` checks for an absolute Python 3.9+ executable and
+imports the runtime. It binds the native session in the endpoint's private
+`.peer-mailbox/messages.sqlite3` and writes `wake-control.json` beside it. The singleton
+listener resumes its `after_seq` cursor from `wake-state.json`. Its wake prompt lists
+Trident mail IDs and directs Claude to the scoped inbox for the message bodies.
 
 ### Messages and native delivery
 
@@ -2160,16 +2256,34 @@ at most 100 messages. Before adding a message after the first, the store stops i
 encoded size would exceed `900 * 1024` UTF-8 bytes. The first pending message is always
 returned, even if it exceeds the budget. One-row lookahead distinguishes a full final
 batch from one with more pending messages. Reads do not mark messages handled or
-advance a cursor. Process and ACK each batch, then read again.
+advance a cursor. For a Claude recipient using its own credential, REST and HTTP MCP
+exclude records with a `readAt` before applying the row and byte limits. They snapshot
+all IDs on the returned page. The response `finish` callback samples the time in
+milliseconds on entry and commits the first `readAt` for each ID still unhandled,
+including queued and uncertain messages. An earlier `close` discards the snapshot,
+so a retry can return the same page. Owner reads include all unhandled records and
+do not record read receipts.
+Only accepted, read messages are eligible for settlement. For the same native ID,
+`Math.floor(lastStopAt * 1000)` must strictly exceed both `readAt` and the time of
+acceptance (the accepted record’s `updatedAt`). A message read while queued therefore
+waits for a Stop after acceptance. For older activity records without this field the
+hub applies the same millisecond test to `updatedAt` only when the event is Stop. Settlement preserves the
+native receipt and adds `handledBy: "turn-end-after-read"`. Automatic handling uses the
+same durable native cleanup as explicit ACK. Other endpoints use explicit ACK.
 
 REST counts the compact JSON array, including brackets and commas. It keeps the array
 response and sets `X-Trident-Inbox-More` to `true` or `false`. HTTP MCP's
 `trident_chat_inbox` keeps the JSON array in the first text block. If more remain, it
-adds a second text block asking the recipient to process and ACK this batch, then read
-again. Its byte count includes the JSON-RPC envelope, request ID and that extra block,
+adds a second text block explaining how to process this batch and read again. For Claude,
+the hint requests another inbox read immediately for the next page. The Claude CLI
+prints the pagination hint on stderr and keeps its JSON array on stdout. The HTTP MCP
+byte count includes the JSON-RPC envelope, request ID and that extra block,
 reserved even for a final batch. It counts JSON escaping of each record inside the
-text string as well as commas. The stdio MCP bridge still wraps the REST array as one
-text block and does not forward the header. `DesktopStore.inbox(id)` remains an
+text string as well as commas. The stdio bridge requests `GET /inbox?view=stdio`. For an authenticated
+endpoint this JSON view includes the messages, the authenticated surface and a copy of
+the response’s `X-Trident-Inbox-More` header. The bridge wraps the array in its first
+text block and converts a true header to the same surface-specific hint as HTTP MCP
+in a second block. The default REST representation remains an array. `DesktopStore.inbox(id)` remains an
 array-returning wrapper over `inboxBatch(id).messages`.
 
 A flush selects the oldest queued message per eligible recipient and probes readiness.
@@ -2180,7 +2294,7 @@ reopens becomes `uncertain`. Only queued messages are eligible for automatic del
 A recipient may acknowledge a message from its inbox, including before delivery
 finishes. The whole ACK batch is validated and marked `handled` transactionally.
 Delivery completion only updates a still-dispatching row. For each message, native
-ACK cleanup waits for delivery and concurrent cleanups share one promise. Legacy
+ACK cleanup waits for delivery and concurrent cleanups share one promise. Native
 mailbox cleanup gets up to three attempts per cleanup, with a 25-second deadline per
 attempt. ACK does not send a reply or wake a model.
 
@@ -2195,7 +2309,7 @@ migration are not backfilled.
 | Local surface | Readiness and delivery |
 |---|---|
 | Codex | Pins the thread ID and cwd, checks the read-only thread metadata for the same workspace and a non-archived thread, then uses `codex queue --thread <nativeId> --message <notice>`. The queue can accept work during another turn. Output containing `Queued message` records acceptance. After acceptance it runs `open -g codex://threads/wake/<nativeId>` for a UUID thread ID; the desktop app resumes the thread itself only while its queue is non-empty, without bringing a window forward, and launches in the background if it was not running. The receipt records `wake: 'sent'` or `'failed'`; a failed wake leaves the message queued until the thread is opened and does not change acceptance. `codex queue --resume` is not used because it hands the thread to a standalone app-server daemon outside the desktop app. |
-| Claude | Requires matching legacy wake state, a fresh unexpired listener lease, live hook and parent identities, and idle activity for delivery. The bridge writes through the legacy mailbox with the Trident message ID as request ID. Its native message ID records acceptance. The session-scoped asyncRewake hook listens for mail. |
+| Claude | Requires matching wake state, a fresh unexpired listener lease, live hook and parent identities, and idle activity for delivery. The hub uses Node SQLite to insert a wake row from codex to claude with the Trident mail ID as request ID. An identical retry returns the same native message ID. Changed content conflicts. Native ACK sets the matching row’s `read_at` idempotently. The session-scoped asyncRewake hook listens for mail. |
 | Antigravity | Checks the original conversation, its workspace and idle state in the summaries database and resolves a live desktop daemon. It runs `agentapi send-message <nativeId> <notice>` and records acceptance when the returned recipient ID matches. |
 
 An explicit probe combines the request's abort signal with the messenger's lifetime
@@ -2406,3 +2520,202 @@ and name an active local Codex endpoint in the same room.
 4. An outage has at most three attempts. The persisted next-attempt delays are one, two
    and four minutes. A queued maintenance request records `maintenance_queued`. A later
    verified idle or busy listener resets the outage budget.
+
+## 11. Claude Code conversations
+
+Trident's `claude` employee and Claude Code desktop's Code tab store conversations the same
+way: one transcript per conversation at `<claude config>/projects/<cwd slug>/<nativeId>.jsonl`
+(`<claude config>` is `$CLAUDE_CONFIG_DIR`, else `~/.claude`). A Trident Claude session's
+`externalId` is that `nativeId`. This section lets the owner see the machine's Claude
+conversations in Trident, hand a Trident conversation to the desktop app, and continue a
+desktop conversation in Trident, with both sides writing the one transcript.
+
+Measured on 2026-11-25 (desktop 6.28899.6, SDK 0.3.293):
+
+- The desktop sidebar lists only its own records
+  (`~/Library/Application Support/Claude/claude-code-sessions/<account>/<org>/local_<id>.json`,
+  each naming a `cliSessionId` and any `priorCliSessionIds`). A conversation the SDK started
+  appears there only after `claude://resume?session=<nativeId>` imports it; the desktop then
+  continues the same transcript under the same id. It refuses the import while a live process
+  holds the conversation, and titles an import that only has an `ai-title` "Untitled".
+- Every live Claude Code process registers `<claude config>/sessions/<pid>.json` with its
+  `sessionId` and deletes it on exit. Idle desktop processes stay registered for hours (37 h
+  seen), and so does a hub `claude` process until its session is closed.
+- A process holding a conversation does not see turns another process appends. Its next turn
+  forks the chain and the other turn drops out of the conversation for good: every later
+  resume follows the newest leaf. Only prevention works.
+
+### Reading
+
+`@trident/core` reads through `@anthropic-ai/claude-agent-sdk` (the version
+`@agentclientprotocol/claude-agent-acp` pins): `listSessions` for the list,
+`getSessionMessages(…, { includeSystemMessages: true })` for history, `getSessionInfo` for
+one conversation and `renameSession` for the title. It never parses transcripts itself and
+never loads one through ACP: `session/load` starts a Claude process, which would then hold
+the conversation.
+
+- **Project.** Walking up from `cwd`, the first directory with a `.git` entry is the root; a
+  `.git` file pointing into `<main>/.git/worktrees/<name>` makes `<main>` the root, so
+  worktrees and sub-folders (the desktop opens this repository at `node_modules/@trident`)
+  fold into their repository. A missing directory is walked from its nearest existing
+  ancestor. No `.git` on the way: the root is `cwd` itself. `name` is the root's base name.
+- **Desktop record.** Read-only and best-effort: every `local_*.json` under the store above
+  maps its `cliSessionId` and `priorCliSessionIds` to `{ listed: true, archived: isArchived }`.
+  Unreadable store or not macOS: `desktop` is null for every conversation; an unreadable
+  record is skipped.
+- **Holders.** Every `<claude config>/sessions/<pid>.json` whose `sessionId` is the
+  conversation and whose `pid` is alive (`kill(pid, 0)` succeeds or fails with `EPERM`).
+  Unparseable entries are ignored.
+- **History.** Messages map to events in order: user text → `message` `user`; assistant
+  text → `message` `assistant`; thinking with text → `message` `thought`; `tool_use` →
+  `tool.call` (`toolCallId` = its id, `title` = tool name plus a one-line summary of the
+  input, `toolKind` from the tool name, `status` `completed`, `input`); `tool_result` →
+  `tool.update` (`completed`, or `failed` when `is_error`, `output` its text); an image →
+  the text `[图片]`. Strings in `input` and `output` are cut at 4000 characters. Messages
+  with `is_meta` and system messages are skipped. A message with `isCompactSummary` is not
+  shown and sets `compacted` (the SDK returns only what follows the last compaction). An
+  event's `ts` is the message's `timestamp` (0 when absent). At most the last 400 messages
+  are converted; `omitted` counts the rest.
+
+### Sharing mode
+
+A `claude` session tagged `claude:shared` (`CLAUDE_SHARED_TAG`) is shared with Claude Code:
+
+- Before every turn the hub releases the conversation if it still holds it, then refuses the
+  turn with `conflict` while any other live process holds it, naming the holder (the desktop
+  app, or another program and its pid). Once the resume has started Trident's own process,
+  it reads the registry again before appending the user message: a holder that is not an SDK
+  process (the desktop app, a CLI) means the desktop took it in between, and the turn is
+  released and refused the same way.
+- After every turn, whatever its outcome, the hub closes the adapter session (`session/close`,
+  bounded to 10 s) and waits up to 5 s for the processes that held it to leave the registry.
+  Each turn therefore resumes the transcript fresh and sees whatever the desktop wrote in
+  between. A failed release is an `error` event (`adapter_failed`) before `turn.end`; the next
+  turn retries it, and until then a remaining process blocks it like any other holder. A
+  session closed or deleted while its turn ran is released all the same; close and delete wait
+  for a turn that is being admitted.
+- A model or effort change on a session the hub does not hold only updates the record; the
+  next resume applies it.
+- The tag belongs to the hub, like the opener tag: tags a request supplies never add or drop
+  it, and `PATCH` keeps what the record has.
+
+The desktop app does not check holders before its own turns in a conversation it already
+lists. A message sent there while a Trident turn runs can still fork the transcript; the UI
+says so next to the composer.
+
+### Handing a session to the desktop
+
+`hub.shareWithClaudeDesktop(sessionId)` (`POST /api/sessions/:id/share`): the session must be
+a `claude` session that is not running, closed, a task's (`task:` tag) or a lead's
+(`leadTaskId`), and its transcript must exist (`bad_request` "先聊一轮再交给桌面版" otherwise).
+The hub tags it `claude:shared` (the same `session.updated` patch carries `externalId`, which
+`session.created` does not, so every client can read the history), releases it as above, and —
+when the desktop does not list the conversation yet — refuses with `conflict` while a holder
+remains (the desktop would refuse the import), then writes the session title as the
+transcript's custom title. Last it runs `/usr/bin/open -g claude://resume?session=<nativeId>`
+on macOS. `openInClaudeDesktop` on a conversation bound to an open Trident session does all of
+this through `share`, so the desktop never imports a conversation Trident still treats as its
+own. It returns `ClaudeDesktopOpen`; elsewhere `opened` is false and the UI shows the
+link. The session stays in Trident and keeps working in sharing mode.
+
+### Continuing a conversation in Trident
+
+`hub.adoptClaudeConversation(nativeId, openedBy)` (`POST /api/claude/conversations/:id/adopt`)
+binds a conversation to a Trident session. An open Trident session whose `externalId` is that
+id is returned with the tag added; a closed one is reopened (`idle`). Either is first held to
+the same eligibility as `share` (not a task's or a lead's), its transcript must exist and its
+directory must pass the working-directory rule. Otherwise a new record:
+agent `claude`, `externalId` = `nativeId`, `cwd` = the conversation's directory after the
+working-directory rule (§1 Sessions; a refused directory is `bad_request`), title = the
+conversation's title, `status` `idle`, `model`/`effort` null, tags `claude:shared` and the
+opener tag, `access` `workspace-write`, `hubTools` true. No process starts until the first
+turn. The record publishes `session.created` and the tag update like any new session.
+
+### HTTP routes
+
+All owner-only (`forbidden` for an agent caller). `/api/claude/conversations/:id` takes the
+native UUID; `/api/sessions/:id/share` and `/api/sessions/:id/park` a Trident session id
+(`bad_request` otherwise).
+
+| Route | Answer |
+| --- | --- |
+| `GET /api/claude/conversations` | `ClaudeConversation[]`, newest first |
+| `GET /api/claude/conversations/:id` | `ClaudeConversationHistory`; unknown id `session_not_found` |
+| `POST /api/claude/conversations/:id/adopt` | the bound `SessionRecord` |
+| `POST /api/claude/conversations/:id/open` | `ClaudeDesktopOpen` (no state change in Trident) |
+| `GET /api/claude/conversations/:id/holders` | `ClaudeHolder[]`: the registry only, no transcript read |
+| `POST /api/sessions/:id/park` | the `SessionRecord` with its new `parkedPrompt` |
+| `DELETE /api/sessions/:id/park` | `{ text: string \| null }` |
+| `POST /api/sessions/:id/share` | `{ session: SessionRecord } & ClaudeDesktopOpen` |
+
+The Studio lists conversations Trident does not have a session for under the `claude`
+employee, in a folded 「桌面版对话」 group by project, hiding the ones the desktop archived;
+the desktop's folder-less chats (`…/Claude/scratch-workspaces/…`) share one group. One opens
+read-only with 「在 Trident 里接着聊」 and 「在桌面版打开」. A `claude:shared` session shows the
+transcript's history (refreshed after each turn and every 15 s while visible) followed by
+the running turn's live events; its 「⋯」 menu item 「在 Claude 桌面版继续」 (「在桌面版打开」
+once shared) calls `share`.
+
+While a shared session is visible and idle the Studio reads its holders every 5 s
+(`/holders`, one read at a time per conversation; answers are ordered by request, so an older
+one never replaces a newer one, and a history read's holders — or its failure — count too).
+Each time the conversation is shown or the page becomes visible again, until the first answer
+since then, and whenever the latest answer says another process holds it, the composer will not
+send — neither will 「重试」 or a held queued prompt's 「现在发送」; nor while a park request is
+on its way. When the latest read failed, sending is left to the hub's own check. A closed
+session neither polls nor offers the two buttons that take the draft elsewhere, and while
+Trident's own turn runs (its process is then the holder) they are not offered either:
+
+- 「带到桌面版发」 copies the draft to the clipboard (the async clipboard API, else the older
+  copy command) and calls `share` (which opens the conversation in the desktop app). The draft
+  is cleared only when both the copy and the open succeeded; a failed copy still opens the
+  conversation and asks the owner to copy by hand. 「等它空了再发」 is disabled while it runs.
+- 「等它空了再发」 parks the draft on the session in the hub (see Parked prompts). The Studio
+  takes the draft out of the composer before the request (and puts it back if the hub refuses),
+  refuses a draft with an `@` relay, and shows the parked text with 「放回输入框」 (unpark, back
+  into the composer). With a prompt already waiting, the button replaces it with the composer's
+  text. Park and unpark never run at the same time; without a live connection the Studio
+  refreshes the session list after either.
+
+Concurrent `hub.claudeHolders` calls for one conversation share one read, and each caller waits
+at most 10 s for it (`timeout`; the read stays shared until it settles). It first releases a
+shared session that is neither running nor closed but
+that the hub still holds (an after-turn release that failed), so the Studio never waits on
+Trident's own process. That release runs inside the same per-conversation admission as
+turns, share and adopt, so it can never close a turn being admitted. A close that outlives its
+10 s deadline stays tracked until it settles; no second close starts against the same session
+meanwhile.
+
+### Parked prompts
+
+`hub.parkPrompt(sessionId, text)` (`POST /api/sessions/:id/park`, body `{ text }`) stores one
+message on a `claude:shared` session that is not closed, as `SessionRecord.parkedPrompt`
+(`{ text, parkedAt, error: null }`, persisted with the record and published as a
+`session.updated` patch, so every Studio window sees the same one). `text` must be non-blank
+(`bad_request`); a newer park replaces a waiting one; parking while the hub is sending the
+current one is `session_busy`. `hub.unparkPrompt(sessionId)` (`DELETE /api/sessions/:id/park`)
+clears it and returns `{ text }` (`text` null when there was none), also `session_busy` while
+sending. Both are owner-only.
+
+The hub alone sends parked prompts, so no window, reload or lost response can send one twice.
+Every 5 s, for each session with a waiting parked prompt (`error` null) and no attempt already
+under way for it (attempts run per session, so a stalled conversation holds up no other), inside that
+conversation's admission: the session must still be shared and `idle` (or `error`: a failed
+last turn does not stop the next) with no turn of its own still settling, the hub asks for its
+own hold to be released as above (a release that fails, or an earlier close still settling,
+leaves the prompt waiting), and the registry must show no holder. The hub then starts the turn exactly
+like `prompt` (all its checks apply). Once the turn is accepted the parked prompt is cleared;
+`conflict` or `session_busy` leave it waiting; any other refusal stops it with that `error`.
+Closing the session stops a waiting parked prompt with the error 「会话已关闭，没有发出」 (it is
+kept, so the owner can take it back, and a later adopt will not send it); deleting the session
+drops it. After a hub restart the stored parked prompts wait again.
+
+Known limits: relays, exports and search read Trident's own event log, so turns the desktop
+wrote (and history from before adoption) are not in them; the SDK hands back nothing from
+before the last compaction; history `seq` restarts at 1 on every read, so an open fold can
+attach to another row once the 400-message window moves. The tag was ordinary before this section;
+stores that predate it must not carry it. Parked prompts assume one hub per data directory;
+a foreign SDK process that attaches in the moment between resume and the post-resume check
+passes as Trident's own; a park whose reply is lost and that the owner repeats after the first
+was delivered is sent again; a hub crash between accepting a parked turn and handing it to the
+adapter loses that turn (as for any prompt).

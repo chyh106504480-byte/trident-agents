@@ -1,8 +1,21 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { AnimatePresence, m } from 'motion/react'
 import type { SessionRecord } from '@trident/protocol'
 import { api } from '../api.js'
 import { agentReadiness } from '../agent-readiness.js'
+import {
+  IMAGE_INPUT_ACCEPT,
+  agentAcceptsImages,
+  attachButtonDisabledReason,
+  extractClipboardFiles,
+  imageDataUri,
+  imageUnsupportedReason,
+  mentionWithImagesError,
+  queueWithImagesError,
+  toImageInputs,
+  type DraftImage,
+  type FileLike,
+} from '../prompt-images.js'
 import { queuedPromptHeld } from '../prompt-queue.js'
 import { sendQueuedPrompt } from '../prompt-queue-sender.js'
 import { actions, getState, useStore } from '../store.js'
@@ -15,43 +28,73 @@ import {
   parseMention,
   relayDisabledReason,
 } from './conversation-data.js'
+import { ImageLightbox, type PreviewImage } from './Messages.js'
 import { ModelPicker } from './ModelPicker.js'
 import { relayTo } from './session-actions.js'
 import { agentProfiles } from './studio-data.js'
 
+const emptyDraftImages: readonly DraftImage[] = []
 const message = (cause: unknown): string => (cause instanceof Error ? cause.message : String(cause))
 
-/** Rounded input area: Enter sends, Shift+Enter breaks the line, 「@」 hands the last answer to a colleague. */
+/** Rounded input area: Enter sends, Shift+Enter breaks the line, supports image attachments and `@` hand-offs. */
 export function Composer({
   session,
   agent,
   hasAssistantAnswer,
   onSent,
+  sendBlocked,
 }: {
   session: SessionRecord
   agent: StudioAgent
   hasAssistantAnswer: boolean
   /** Called when the boss sent something, so the thread can jump back to the bottom. */
   onSent: () => void
+  /** Why nothing can be sent right now (another process holds a shared Claude conversation). */
+  sendBlocked?: string
 }) {
   const sessionId = session.id
-  // The draft lives in the store so it survives switching conversations and layouts.
+  // Draft text, image attachments and attachment errors live in the store so layout/tab/session switches keep them.
   const text = useStore((s) => s.drafts[sessionId] ?? '')
+  const images = useStore((s) => s.draftImages[sessionId] ?? emptyDraftImages)
+  const readingCount = useStore((s) => s.readingImages[sessionId] ?? 0)
+  const error = useStore((s) => s.composerErrors[sessionId] ?? null)
   const queuedPrompt = useStore((s) => s.queuedPrompts[sessionId] ?? null)
   const queueError = useStore((s) => s.queueErrors[sessionId] ?? null)
   const agents = useStore((s) => s.agents)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
   const [sending, setSending] = useState(false)
-  const [error, setError] = useState<string | null>(null)
   const [active, setActive] = useState(0)
   const [dismissedMention, setDismissedMention] = useState(false)
+  const [previewIndex, setPreviewIndex] = useState<number | null>(null)
 
   const running = session.status === 'running'
   const closed = session.status === 'closed'
+  const reading = readingCount > 0
   const name = agentProfiles[agent].name
   const agentRow = agents.find((row) => row.descriptor.id === session.agentId) ?? null
+  const accepts = agentAcceptsImages(agentRow?.descriptor)
+  const attachDisabledReason = attachButtonDisabledReason({
+    closed,
+    sending,
+    acceptsImages: accepts,
+    agentName: name,
+    imageCount: images.length,
+  })
   const readiness = agentReadiness(agentRow)
   const choices = modelChoices(agentRow)
+
+  const renderedImages = useMemo(() => {
+    const previews: PreviewImage[] = []
+    const rows = images.map((img) => {
+      const src = imageDataUri(img)
+      if (!src) return { img, src: null, previewIndex: null }
+      const nextIndex = previews.length
+      previews.push({ src, label: img.name })
+      return { img, src, previewIndex: nextIndex }
+    })
+    return { rows, previews }
+  }, [images])
 
   useEffect(() => {
     const focus = (): void => textareaRef.current?.focus()
@@ -82,27 +125,71 @@ export function Composer({
     textareaRef.current?.focus()
   }
 
+  const addFiles = (files: readonly FileLike[]): void => {
+    void actions.attachDraftFiles(sessionId, files, {
+      closed,
+      acceptsImages: accepts,
+      agentName: name,
+    })
+  }
+
   const send = async (): Promise<void> => {
-    if (closed || running || sending || !text.trim()) return
+    if (closed || running || sending || sendBlocked) return
+    if (reading) {
+      actions.setComposerError(sessionId, '图片正在读取中，请稍候再发送')
+      return
+    }
     const pending = text
-    const mention = parseMention(pending, session.agentId)
+    const pendingImages = images
+    if (!pending.trim() && pendingImages.length === 0) return
+
+    const mention = pending.trim() ? parseMention(pending, session.agentId) : null
+    if (mention) {
+      const mentionErr = mentionWithImagesError(pendingImages.length > 0, reading)
+      if (mentionErr) {
+        actions.setComposerError(sessionId, mentionErr)
+        return
+      }
+      const blocked = relayDisabledReason({
+        hasSession: true,
+        status: session.status,
+        hasAssistantMessage: hasAssistantAnswer,
+      })
+      if (blocked) {
+        actions.setComposerError(sessionId, blocked)
+        return
+      }
+    }
+    if (pendingImages.length > 0 && !accepts) {
+      actions.setComposerError(sessionId, imageUnsupportedReason(name))
+      return
+    }
+
     setSending(true)
-    setError(null)
+    actions.setComposerError(sessionId, null)
     try {
       if (mention) {
-        const blocked = relayDisabledReason({ hasSession: true, status: session.status, hasAssistantMessage: hasAssistantAnswer })
-        if (blocked) throw new Error(blocked)
         const created = await relayTo(sessionId, mention.agentId, mention.instruction)
         if (getState().drafts[sessionId] === pending) actions.setDraft(sessionId, '')
         actions.select(created)
         return
       }
       onSent()
-      await api.prompt(sessionId, pending)
-      // Only clear what was sent: anything typed meanwhile belongs to the next message.
+      await api.prompt(
+        sessionId,
+        pending.trim() ? pending : '',
+        pendingImages.length > 0 ? toImageInputs(pendingImages) : undefined,
+      )
+      // Only clear what was sent: anything typed or attached meanwhile belongs to the next message.
       if (getState().drafts[sessionId] === pending) actions.setDraft(sessionId, '')
+      if (pendingImages.length > 0) {
+        actions.removeDraftImages(
+          sessionId,
+          pendingImages.map((img) => img.id),
+        )
+      }
     } catch (cause) {
-      setError(message(cause))
+      actions.setComposerError(sessionId, message(cause))
     } finally {
       setSending(false)
     }
@@ -110,11 +197,18 @@ export function Composer({
 
   // While a turn runs the message is parked and goes out when it ends normally (prompt-queue-sender).
   const queue = (): void => {
-    if (!running || !text.trim()) return
-    if (parseMention(text, session.agentId)) {
-      setError('本轮结束后才能转交')
+    if (!running) return
+    const queueImgErr = queueWithImagesError(images.length > 0, reading)
+    if (queueImgErr) {
+      actions.setComposerError(sessionId, queueImgErr)
       return
     }
+    if (!text.trim()) return
+    if (parseMention(text, session.agentId)) {
+      actions.setComposerError(sessionId, '本轮结束后才能转交')
+      return
+    }
+    actions.setComposerError(sessionId, null)
     actions.queuePrompt(sessionId, text)
     actions.setDraft(sessionId, '')
   }
@@ -127,11 +221,11 @@ export function Composer({
   }
 
   const cancel = async (): Promise<void> => {
-    setError(null)
+    actions.setComposerError(sessionId, null)
     try {
       await api.cancel(sessionId)
     } catch (cause) {
-      setError(message(cause))
+      actions.setComposerError(sessionId, message(cause))
     }
   }
 
@@ -143,7 +237,26 @@ export function Composer({
   const queueHeld = queuedPromptHeld(session.status, session.lastStopReason, queuedPrompt !== null)
   const preview =
     queuedPrompt === null ? '' : Array.from(queuedPrompt).length > 60 ? `${Array.from(queuedPrompt).slice(0, 60).join('')}…` : queuedPrompt
-  const canSubmit = !closed && text.trim().length > 0 && !sending
+  const hasSendableContent = text.trim().length > 0 || images.length > 0
+  const canSubmit =
+    !closed &&
+    !sending &&
+    !reading &&
+    (running
+      ? text.trim().length > 0 && images.length === 0
+      : !sendBlocked && hasSendableContent && (images.length === 0 || accepts))
+  const sendTitle = reading
+    ? '图片正在读取中…'
+    : running
+      ? images.length > 0
+        ? '排队只支持文字，请等本轮结束后再发送图片'
+        : '排队，本轮结束后发送'
+      : sendBlocked ??
+        (images.length > 0 && !accepts
+          ? imageUnsupportedReason(name)
+          : readiness.ok
+            ? '发送'
+            : readiness.reason)
 
   return (
     <div className="cv-composer">
@@ -155,7 +268,7 @@ export function Composer({
             {preview}
           </span>
           {queueHeld ? (
-            <button type="button" onClick={() => void sendQueuedPrompt(sessionId, queuedPrompt)}>
+            <button type="button" disabled={closed || sendBlocked !== undefined} title={closed ? '这个会话已经关闭' : sendBlocked} onClick={() => void sendQueuedPrompt(sessionId, queuedPrompt)}>
               现在发送
             </button>
           ) : null}
@@ -166,6 +279,18 @@ export function Composer({
       ) : null}
       {queueError ? <div className="cv-hintline bad" role="alert">排队的这句没有发出去：{queueError}</div> : null}
       <div className="cv-box">
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept={IMAGE_INPUT_ACCEPT}
+          multiple
+          hidden
+          onChange={(e) => {
+            const selected = Array.from(e.currentTarget.files ?? [])
+            e.currentTarget.value = ''
+            if (selected.length > 0) addFiles(selected)
+          }}
+        />
         <AnimatePresence>
         {picking ? (
           <m.div
@@ -194,6 +319,40 @@ export function Composer({
           </m.div>
         ) : null}
         </AnimatePresence>
+        {renderedImages.rows.length > 0 || reading ? (
+          <div className="cv-attachments" aria-label="已添加图片">
+            {renderedImages.rows.map(({ img, src, previewIndex: itemPreviewIndex }) => (
+              <div key={img.id} className="cv-thumb">
+                <button
+                  type="button"
+                  className="cv-thumb-open"
+                  aria-label={`预览 ${img.name}`}
+                  title={`${img.name}（点击查看大图）`}
+                  onClick={() => {
+                    if (itemPreviewIndex !== null) setPreviewIndex(itemPreviewIndex)
+                  }}
+                >
+                  {src ? <img src={src} alt={img.name} /> : <span>{img.name}</span>}
+                </button>
+                <button
+                  type="button"
+                  className="cv-thumb-rm"
+                  aria-label={`移除 ${img.name}`}
+                  title={`移除 ${img.name}`}
+                  disabled={sending}
+                  onClick={() => actions.removeDraftImage(sessionId, img.id)}
+                >
+                  ✕
+                </button>
+              </div>
+            ))}
+            {reading ? (
+              <div className="cv-thumb loading" role="status" aria-label="正在读取图片">
+                <span className="cv-spin" aria-hidden="true" />
+              </div>
+            ) : null}
+          </div>
+        ) : null}
         <textarea
           ref={textareaRef}
           rows={1}
@@ -202,6 +361,12 @@ export function Composer({
           placeholder={closed ? '这个会话已经关闭' : `对 ${name} 说点什么…`}
           aria-label="消息输入框"
           onChange={(e) => setText(e.target.value)}
+          onPaste={(e) => {
+            const files = extractClipboardFiles(e.clipboardData)
+            if (files.length === 0) return
+            e.preventDefault()
+            addFiles(files)
+          }}
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing) return
             if (picking) {
@@ -227,27 +392,56 @@ export function Composer({
           }}
         />
         <div className="cv-box-row">
-        <ModelPicker session={session} agent={agent} choices={choices} efforts={agentRow?.efforts ?? null} defaultModel={agentRow?.descriptor.defaultModel ?? null} />
-        <span className="cv-spacer" />
-        {running ? (
-          <button type="button" className="cv-stop" aria-label="停止本轮" title="停止本轮" onClick={() => void cancel()}>
-            ■
+          <span
+            className="cv-attach-wrap"
+            title={attachDisabledReason ?? undefined}
+            onClick={() => {
+              if (attachDisabledReason && !closed && !sending) {
+                actions.setComposerError(sessionId, attachDisabledReason)
+              }
+            }}
+          >
+            <button
+              type="button"
+              className="cv-attach"
+              aria-label="添加图片附件"
+              title={attachDisabledReason ?? '添加图片（PNG、JPEG、WebP、GIF，最多 6 张，单张不超过 5 MB）'}
+              disabled={attachDisabledReason !== null}
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <span aria-hidden="true">＋</span>
+              <span>附件</span>
+            </button>
+          </span>
+          <ModelPicker session={session} agent={agent} choices={choices} efforts={agentRow?.efforts ?? null} defaultModel={agentRow?.descriptor.defaultModel ?? null} />
+          <span className="cv-spacer" />
+          {running ? (
+            <button type="button" className="cv-stop" aria-label="停止本轮" title="停止本轮" onClick={() => void cancel()}>
+              ■
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="cv-send"
+            aria-label={running ? '排队，本轮结束后发送' : '发送'}
+            title={sendTitle}
+            disabled={!canSubmit}
+            onClick={submit}
+          >
+            {sending || reading ? '…' : '↑'}
           </button>
-        ) : null}
-        <button
-          type="button"
-          className="cv-send"
-          aria-label={running ? '排队，本轮结束后发送' : '发送'}
-          title={running ? '排队，本轮结束后发送' : readiness.ok ? '发送' : readiness.reason}
-          disabled={!canSubmit}
-          onClick={submit}
-        >
-          {sending ? '…' : '↑'}
-        </button>
         </div>
       </div>
-      <div className="cv-hint">Enter 发送 · Shift+Enter 换行 · 输入 @ 可以把话转给别的员工</div>
+      <div className="cv-hint">Enter 发送 · Shift+Enter 换行 · 支持拖入、粘贴或点「附件」添加图片 · 输入 @ 可以把话转给别的员工</div>
       {error ? <div className="cv-hintline bad" role="alert">{error}</div> : null}
+      {previewIndex !== null && renderedImages.previews.length > 0 ? (
+        <ImageLightbox
+          images={renderedImages.previews}
+          index={previewIndex}
+          onIndexChange={setPreviewIndex}
+          onClose={() => setPreviewIndex(null)}
+        />
+      ) : null}
     </div>
   )
 }

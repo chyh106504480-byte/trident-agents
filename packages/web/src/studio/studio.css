@@ -123,6 +123,13 @@
 .studio .sess-wrap:hover .more,.studio .sess-wrap:focus-within .more,.studio .sess-wrap.menu-open .more{opacity:1;pointer-events:auto}
 .studio .sess-wrap:hover .t,.studio .sess-wrap:focus-within .t,.studio .sess-wrap.menu-open .t{opacity:0}
 @media (hover:none){.studio .sess-wrap .more{opacity:1;pointer-events:auto}.studio .sess-wrap .t{opacity:0}.studio .sess-wrap .sess.on+.more{opacity:1}}
+.studio .others{display:flex;flex-direction:column;gap:1px;margin-top:2px}
+.studio .others-head{color:var(--fg3);font-size:12.5px}
+.studio .others-head .chev{flex:none;width:10px;text-align:center;line-height:1;transition:transform .2s cubic-bezier(.3,.8,.3,1)}
+.studio .others.open .others-head .chev{transform:rotate(90deg)}
+.studio .others-list>div{display:flex;flex-direction:column;gap:1px;margin-left:11px;padding-left:8px;border-left:1px dashed var(--line)}
+.studio .others-list .sess:not(.on){color:var(--fg3)}
+.studio .others-list .sess:not(.on):hover{color:var(--fg2)}
 .studio .inline-name{display:flex;flex-direction:column;gap:2px;flex:1;min-width:0}
 .studio .inline-name input{font:inherit;color:var(--fg);width:100%;min-width:0;padding:0 6px;margin:-1px 0;border:1px solid var(--line);border-radius:7px;background:var(--panel2);outline:none}
 .studio .inline-name input:focus{border-color:var(--fg3)}
@@ -184,7 +191,7 @@
 .studio .menu-err{font-size:11.5px;color:var(--bad);padding:6px 12px 4px;max-width:240px}
 
 /* conversation. Class names are cv-* to stay clear of the generic .msg/.composer names. */
-.studio .cv{flex:1;min-height:0;display:flex;flex-direction:column}
+.studio .cv{flex:1;min-height:0;display:flex;flex-direction:column;position:relative}
 .studio .cv-scroll{flex:1;overflow:auto;min-height:0;margin-top:10px;border-top:1px solid var(--line)}
 .studio .cv-thread{max-width:780px;margin:0 auto;padding:30px 32px 18px;display:flex;flex-direction:column;gap:20px}
 .studio .cv-msg{display:flex;gap:14px}
@@ -549,3 +556,44 @@ body{overflow:hidden;background:#111}
 /* portraits never start a native image drag, so a portrait used as the slider thumb drags like the drawn characters */
 .studio .orb img{-webkit-user-drag:none;user-select:none}
 .studio .ef-inner img{pointer-events:none}
+
+/* image attachments, drop hint, message thumbnails & full-screen lightbox */
+.studio .cv-drop-overlay{position:absolute;inset:12px 18px;z-index:8;pointer-events:none;border-radius:20px;border:2px dashed var(--ink);background:color-mix(in srgb,var(--panel) 84%,transparent);backdrop-filter:blur(6px);display:grid;place-items:center}
+.studio .cv-drop-overlay.blocked{border-color:var(--bad);background:color-mix(in srgb,var(--tint-peach) 78%,var(--panel))}
+.studio .cv-drop-card{padding:18px 26px;border-radius:16px;background:var(--panel);box-shadow:var(--shadow);text-align:center;display:flex;flex-direction:column;gap:4px;max-width:84%}
+.studio .cv-drop-card b{font-size:15px;font-weight:700;color:var(--fg)}
+.studio .cv-drop-overlay.blocked .cv-drop-card b{color:var(--bad)}
+.studio .cv-drop-card span{font-size:12.5px;color:var(--fg2)}
+.studio .cv.dragging-files .cv-box{border-color:var(--ink)}
+
+.studio .cv-attachments{flex:1 1 100%;display:flex;flex-wrap:wrap;gap:10px;padding:2px 0 6px}
+.studio .cv-thumb{position:relative;width:64px;height:64px;border-radius:12px;background:var(--panel2);border:1px solid var(--line);flex:none}
+.studio .cv-thumb.loading{display:grid;place-items:center}
+.studio .cv-thumb-open{width:100%;height:100%;padding:0;border-radius:11px;overflow:hidden;display:grid;place-items:center;cursor:zoom-in}
+.studio .cv-thumb-open img{width:100%;height:100%;object-fit:cover;display:block}
+.studio .cv-thumb-rm{position:absolute;top:-6px;right:-6px;width:20px;height:20px;border-radius:50%;background:var(--ink);color:var(--onink);font-size:11px;line-height:1;display:grid;place-items:center;box-shadow:var(--soft);transition:transform .15s}
+.studio .cv-thumb-rm:hover:not(:disabled){transform:scale(1.08)}
+.studio .cv-thumb-rm:disabled{opacity:.45;cursor:default}
+
+.studio .cv-attach-wrap{display:inline-flex;flex:none}
+.studio .cv-attach{display:inline-flex;align-items:center;gap:4px;padding:3px 10px;border-radius:99px;font-size:12.5px;color:var(--fg2);transition:background .2s,color .2s}
+.studio .cv-attach:hover:not(:disabled){background:var(--panel2);color:var(--fg)}
+.studio .cv-attach:disabled{opacity:.45;cursor:not-allowed;color:var(--fg3)}
+
+.studio .cv-bub.img-only{padding:8px}
+.studio .cv-msg-images{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+.studio .cv-msg-images:first-child{margin-top:0}
+.studio .cv-msg-img{padding:0;border-radius:12px;overflow:hidden;border:1px solid var(--line);background:var(--panel);max-width:200px;max-height:160px;display:block;cursor:zoom-in;transition:transform .15s,box-shadow .15s}
+.studio .cv-msg-img:hover{transform:translateY(-1px);box-shadow:var(--soft)}
+.studio .cv-msg-img img{display:block;max-width:200px;max-height:160px;width:auto;height:auto;object-fit:cover}
+
+.studio .cv-lightbox{position:fixed;inset:0;z-index:60;background:rgba(12,15,22,.84);backdrop-filter:blur(8px);display:flex;flex-direction:column;padding:20px;color:#fff}
+.studio .cv-lightbox-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex:none;padding:0 6px 12px}
+.studio .cv-lightbox-label{font-size:13px;color:rgba(255,255,255,.85);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.studio .cv-lightbox-close{flex:none;padding:5px 14px;border-radius:99px;background:rgba(255,255,255,.16);color:#fff;font-size:13px;transition:background .15s}
+.studio .cv-lightbox-close:hover{background:rgba(255,255,255,.28)}
+.studio .cv-lightbox-stage{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;gap:16px;position:relative}
+.studio .cv-lightbox-img{max-width:min(88vw,1200px);max-height:calc(100vh - 108px);object-fit:contain;border-radius:12px;box-shadow:var(--shadow);cursor:default}
+.studio .cv-lightbox-nav{width:40px;height:40px;flex:none;border-radius:50%;background:rgba(255,255,255,.16);color:#fff;font-size:22px;line-height:1;display:grid;place-items:center;transition:background .15s}
+.studio .cv-lightbox-nav:hover{background:rgba(255,255,255,.28)}
+:root[data-desktop='1'] .studio .cv-lightbox{-webkit-app-region:no-drag;padding-top:46px}

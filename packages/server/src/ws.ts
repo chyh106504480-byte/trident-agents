@@ -3,6 +3,7 @@ import type { Duplex } from 'node:stream'
 import { WebSocketServer, type WebSocket } from 'ws'
 import type { TridentCore } from '@trident/core'
 import type { AgentDescriptor, AgentHealth, EffortOption, ModelOption, SessionRecord, StoredEvent } from '@trident/protocol'
+import { isAllowedHost } from './http.js'
 
 /** What `attachWebSocket` needs from the surrounding server. */
 export type WsDeps = {
@@ -228,9 +229,14 @@ export function attachWebSocket(deps: WsDeps): () => Promise<void> {
   heartbeat.unref?.()
 
   const onUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer): void => {
+    if (!isAllowedHost(req)) {
+      socket.write('HTTP/1.1 421 Misdirected Request\r\nConnection: close\r\n\r\n')
+      socket.destroy()
+      return
+    }
     let url: URL
     try {
-      url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`)
+      url = new URL(req.url ?? '/', `http://${req.headers.host}`)
     } catch {
       socket.destroy()
       return

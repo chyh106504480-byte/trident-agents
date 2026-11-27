@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import './desktop-http.test.js'
+import './prompt-images-http.test.js'
 import { mkdtemp, rm, utimes, writeFile } from 'node:fs/promises'
 import type { IncomingMessage } from 'node:http'
 import { tmpdir } from 'node:os'

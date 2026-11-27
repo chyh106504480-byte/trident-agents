@@ -1140,7 +1140,7 @@ describe('task prompt edge cases', () => {
 })
 
 describe('session store', () => {
-  it('migrates old session rows with access defaults', () => {
+  it('migrates old session rows with access defaults and nullable parked prompts', () => {
     const dir = mkdtempSync(join(tmpdir(), 'trident-old-sessions-'))
     const database = new DatabaseSync(join(dir, 'trident.db'))
     database.exec(`
@@ -1175,14 +1175,17 @@ describe('session store', () => {
     assert.equal(old?.access, 'workspace-write')
     assert.equal(old?.hubTools, true)
     assert.equal(old?.resumeId, null)
+    assert.equal(old?.parkedPrompt, null)
     assert.equal(old?.leadTaskId, null)
     assert.equal(store.findByExternalId('codex', 'codex_old')?.leadTaskId, null)
     assert.equal(store.listSessions()[0]?.leadTaskId, null)
     assert.equal(old?.effort, null)
+    const parked = { text: 'from an upgraded store', parkedAt: 123, error: null }
     store.updateSession('ses_old', {
       access: 'read-only',
       hubTools: false,
       resumeId: 'thread-old',
+      parkedPrompt: parked,
     })
     assert.deepEqual(
       (({ access, hubTools, resumeId }) => ({ access, hubTools, resumeId }))(
@@ -1195,6 +1198,7 @@ describe('session store', () => {
     store.close()
 
     const reopened = createSessionStore({ dataDir: dir })
+    assert.deepEqual(reopened.getSession('ses_old')?.parkedPrompt, parked)
     assert.equal(reopened.getSession(lead.id)?.leadTaskId, 'tsk_0123456789ab')
     assert.deepEqual(
       (({ access, hubTools, resumeId }) => ({ access, hubTools, resumeId }))(
@@ -1213,6 +1217,35 @@ describe('session store', () => {
     assert.equal(store.getSession('ses_nope'), null)
     assert.throws(() => store.updateSession('ses_nope', { title: 'x' }), TridentError)
     store.close()
+  })
+
+  it('round-trips parked prompts through creation, updates and every session read', () => {
+    const store = freshStore()
+    const base = seedSession(store)
+    const waiting = { text: '  稍后发送\n第二行  ', parkedAt: 123, error: null }
+    const stopped = { ...waiting, error: 'closed' }
+    const record = store.createSession({ ...base, id: 'ses_parked', externalId: 'parked', parkedPrompt: waiting })
+    assert.deepEqual(record.parkedPrompt, waiting)
+    assert.deepEqual(store.updateSession(record.id, { title: 'renamed' }).parkedPrompt, waiting)
+    assert.deepEqual(store.updateSession(record.id, { parkedPrompt: stopped }).parkedPrompt, stopped)
+    for (const read of [store.getSession(record.id), store.findByExternalId(base.agentId, 'parked'),
+      store.listSessions().find(s => s.id === record.id), store.exportSession(record.id).record]) {
+      assert.deepEqual(read?.parkedPrompt, stopped)
+    }
+    store.updateSession(record.id, { parkedPrompt: null })
+    assert.equal(store.getSession(record.id)?.parkedPrompt, null)
+    const database = new DatabaseSync(join(store.dataDir, 'trident.db'))
+    try {
+      assert.equal(database.prepare('SELECT parked_prompt FROM sessions WHERE id = ?').get(record.id)?.parked_prompt, null)
+      const damage = database.prepare('UPDATE sessions SET parked_prompt = ? WHERE id = ?')
+      for (const value of ['{broken', '[]', '{"text":"missing timestamp and error"}']) {
+        damage.run(value, record.id)
+        assert.equal(store.getSession(record.id)?.parkedPrompt, null)
+      }
+    } finally {
+      database.close()
+      store.close()
+    }
   })
 
   it('assigns strictly increasing per-session sequence numbers', () => {

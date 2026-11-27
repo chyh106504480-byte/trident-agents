@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
+import { writeFileSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -582,4 +583,53 @@ test('generated members mirror the repository organisation and stay valid', { ti
   const validation = parseOrg(JSON.stringify(org), ['claude', 'codex', 'agy'])
   assert.deepEqual(validation.problems, [])
   assert.notEqual(validation.org, null)
+})
+
+test('init --full requires acknowledgement and writes the complete roster', { timeout: 5_000 }, async (t) => {
+  const project = await makeProject(t)
+  const output = []
+  const run = (...args) => initProject({
+    ...parseCliArgs([project, '--full', '--no-check', ...args]), signal: t.signal,
+  }, {
+    home: project,
+    input: { isTTY: false },
+    print: (message) => output.push(message),
+  })
+  await assert.rejects(run(), { code: 'bad_request', message: /--i-understand-antigravity-risk/ })
+  assert.deepEqual(await readdir(project), [])
+  await run('--i-understand-antigravity-risk')
+  assert.match(output.join('\n'), /已写入 trident.org.json/)
+  assert.equal((await stat(path.join(project, '.trident', 'antigravity-risk-ack'))).mode & 0o777, 0o600)
+  const org = await readJson(project, 'trident.org.json')
+  assert.equal(org.project.defaultAssignee, 'agy')
+  assert.deepEqual(org.members.map(({ agentId, active, reviewedBy }) => [agentId, active, reviewedBy]), [
+    ['claude', true, undefined], ['codex', true, 'agy'], ['agy', true, 'codex'],
+  ])
+})
+
+test('full init preserves an org created during confirmation and uses the latest gitignore', { timeout: 5_000 }, async (t) => {
+  for (const concurrentOrg of [true, false]) {
+    const projectDir = await makeProject(t)
+    const orgPath = path.join(projectDir, 'trident.org.json')
+    const ignorePath = path.join(projectDir, '.gitignore')
+    const run = initProject({
+      projectDir, full: true, noCheck: true, acknowledged: true,
+    }, {
+      home: projectDir,
+      input: { isTTY: false },
+      print: (text) => {
+        if (!text.includes('Google 的 Antigravity FAQ')) return
+        writeFileSync(ignorePath, 'concurrent-entry/\n')
+        if (concurrentOrg) writeFileSync(orgPath, 'concurrent org\n')
+      },
+    })
+    if (concurrentOrg) {
+      await assert.rejects(run, { code: 'conflict' })
+      assert.equal(await readFile(orgPath, 'utf8'), 'concurrent org\n')
+      assert.equal(await readFile(ignorePath, 'utf8'), 'concurrent-entry/\n')
+    } else {
+      await run
+      assert.equal(await readFile(ignorePath, 'utf8'), 'concurrent-entry/\n\n# Trident\n.trident/\n')
+    }
+  }
 })

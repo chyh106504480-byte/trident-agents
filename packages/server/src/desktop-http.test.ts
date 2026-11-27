@@ -77,6 +77,7 @@ const createMockResponse = (): {
       if (value !== undefined) payload = Buffer.isBuffer(value) ? value.toString('utf8') : value
       this.writableEnded = true
       this.headersSent = true
+      res.emit('finish')
     },
   }) as unknown as ServerResponse
   return {
@@ -104,6 +105,40 @@ const dispatchInMemory = async (
     headers: { get: getHeader },
     json: async () => JSON.parse(body) as unknown,
   }
+}
+
+for (const protocol of ['REST', 'MCP']) {
+  test(`${protocol} Claude inbox stays unread when the response closes before finish`, async t => {
+    const root = mkdtempSync(join(tmpdir(), 'trident-interrupted-inbox-'))
+    const { createDesktopStore, createDesktopMessenger } = await import('@trident/core')
+    const { handleDesktopRoute } = await import(`./desktop-http.${extension}`)
+    const store = createDesktopStore(root)
+    const messenger = createDesktopMessenger({ store, transport: { probe: async () => ({ state: 'busy' }),
+      deliver: async () => { throw Error('unexpected dispatch') } } })
+    t.after(async () => { await messenger.dispose(); rmSync(root, { recursive: true, force: true }) })
+    const enroll = (surface: 'codex' | 'claude') => store.enroll({ surface, nativeId: surface, hostId: 'local', cwd: root, title: surface })
+    const a = enroll('codex'), b = enroll('claude')
+    const room = store.createRoom({ name: 'pair', members: [a.endpoint.id, b.endpoint.id] })
+    const mail = store.send(a.endpoint.id, { roomId: room.id, to: b.endpoint.id, body: 'payload', requestId: 'mail' })
+    assert.ok(store.claim(mail.id))
+    store.finish(mail.id, 'accepted', {})
+    const request = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'trident_chat_inbox' } }
+    const req = Object.assign(Readable.from(protocol === 'MCP' ? [Buffer.from(JSON.stringify(request))] : []), {
+      method: protocol === 'MCP' ? 'POST' : 'GET', socket: { localPort: 4317 },
+      headers: { authorization: `Bearer ${b.key}`, 'content-type': 'application/json' },
+    }) as unknown as IncomingMessage
+    const url = new URL(protocol === 'MCP' ? '/api/desktop/mcp' : '/api/desktop/inbox', 'http://localhost')
+    const { res } = createMockResponse()
+    let body = ''
+    Object.assign(res, { end: (value: string) => { body = value } })
+    await handleDesktopRoute({ req, res, url, messenger, owner: false })
+    assert.ok(body.includes(mail.id))
+    assert.equal(store.message(mail.id).readAt, undefined)
+    res.emit('close')
+    res.emit('finish')
+    assert.equal(store.message(mail.id).readAt, undefined)
+    assert.equal(messenger.readInbox(b.endpoint.id).messages[0]?.id, mail.id)
+  })
 }
 
 test('desktop HTTP capabilities isolate rooms, forbid enrollment and preserve the recipient identity', { timeout: 10_000 }, async () => {
@@ -161,10 +196,27 @@ test('desktop HTTP capabilities isolate rooms, forbid enrollment and preserve th
     assert.equal((await request(a.key, '/endpoints', {})).status, 403)
     assert.equal((await request(a.key, `/inbox?endpoint=${b.endpoint.id}`)).status, 403)
     assert.equal((await request(c.key, `/messages/${message.id}`)).status, 403)
-    const inbox = await (await request(b.key, '/inbox')).json() as { id: string }[]
+    assert.equal(store.claim(message.id), true)
+    store.finish(message.id, 'accepted', { transport: 'test' })
+    assert.equal((await request('owner-test', `/inbox?endpoint=${b.endpoint.id}`)).status, 200)
+    assert.equal(store.message(message.id).readAt, undefined)
+    const inbox = await (await request(b.key, '/inbox')).json() as { id: string; readAt?: number }[]
+    assert.equal(inbox[0]?.readAt, undefined)
+    assert.equal(typeof store.message(message.id).readAt, 'number')
     assert.equal(inbox[0]?.id, message.id)
     assert.equal((await request(b.key, '/ack', { ids: [message.id] })).status, 200)
     assert.deepEqual(await (await request(b.key, '/inbox')).json(), [])
+    for (let i = 0; i < 101; i++) {
+      store.send(a.endpoint.id, { roomId: room.id, to: b.endpoint.id, body: 'queued', requestId: `page-${i}` })
+    }
+    for (const [count, more] of [[100, 'true'], [1, 'false']] as const) {
+      const response = await request(b.key, '/inbox?view=stdio')
+      const page = await response.json() as { messages: unknown[]; headers: Record<string, string>; surface: string }
+      assert.equal(page.surface, 'claude')
+      assert.equal(page.messages.length, count)
+      assert.equal(response.headers.get('X-Trident-Inbox-More'), more)
+      assert.equal(page.headers['X-Trident-Inbox-More'], more)
+    }
   } finally {
     if (listening) await closeServer(server)
     await messenger.dispose()
@@ -272,6 +324,11 @@ test('desktop MCP HTTP speaks the scoped protocol without native client registra
     assert.equal(outgoing.result.isError, undefined)
     const mail = JSON.parse(outgoing.result.content[0].text)
     assert.equal(mail.from, a.endpoint.id)
+    assert.equal(store.claim(mail.id), true)
+    store.finish(mail.id, 'accepted', { transport: 'test' })
+    const inbox = await (await rpc(b.key, { jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'trident_chat_inbox' } })).json() as any
+    assert.equal(JSON.parse(inbox.result.content[0].text)[0].readAt, undefined)
+    assert.equal(typeof store.message(mail.id).readAt, 'number')
     const ackWrong = await (await rpc(a.key, { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'trident_chat_ack', arguments: { ids: [mail.id] } } })).json() as any
     assert.equal(ackWrong.result.isError, true)
     const ack = await (await rpc(b.key, { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'trident_chat_ack', arguments: { ids: [mail.id] } } })).json() as any
@@ -297,6 +354,145 @@ const testLogger: Logger = {
   error() {},
   child() { return this },
 }
+
+test('Claude conversation routes require the owner, validate route IDs and forward the opener and history limit', async () => {
+  const { createHttpHandler } = await import('./http.js')
+  const { TridentError } = await import('@trident/protocol')
+  const nativeId = '0d9982ed-c8ba-4570-a73e-66ce32478442'
+  const sessionId = 'ses_0123456789ab'
+  const conversation = { nativeId, sessionId }
+  const session = { id: sessionId, externalId: nativeId }
+  const history = { conversation, events: [], compacted: false, omitted: 0 }
+  const open = { opened: false, url: 'claude://resume?session=' + nativeId }
+  const holders = [{ pid: 29, entrypoint: 'claude-desktop', status: 'idle' }]
+  const calls: unknown[][] = []
+  let held = false
+  const hub = {
+    descriptors: [],
+    async claudeConversations() { calls.push(['list']); return [conversation] },
+    async claudeConversation(id: string, opts: { limit?: number }) {
+      calls.push(['history', id, opts.limit])
+      if (id !== nativeId) throw new TridentError('session_not_found', 'Unknown conversation')
+      return history
+    },
+    async adoptClaudeConversation(id: string, opener: string) { calls.push(['adopt', id, opener]); return session },
+    async claudeHolders(id: string) { calls.push(['holders', id]); return holders },
+    async openInClaudeDesktop(id: string) {
+      calls.push(['open', id])
+      if (id !== nativeId) throw new TridentError('session_not_found', 'Unknown conversation')
+      if (held) throw new TridentError('conflict', 'Held by CLI pid 29')
+      return open
+    },
+    async shareWithClaudeDesktop(id: string) {
+      calls.push(['share', id])
+      if (held) throw new TridentError('conflict', 'Held by CLI pid 29')
+      return { session, ...open }
+    },
+  }
+  const handler = createHttpHandler({
+    core: { hub, logger: testLogger } as unknown as TridentCore,
+    cwdDefault: process.cwd(), version: 'test', webDist: null, token: 'owner-test',
+  })
+  const request = (method: string, path: string, caller?: string) => dispatchInMemory(handler, {
+    method, path, headers: { authorization: 'Bearer owner-test', ...(caller ? { 'x-trident-caller': caller } : {}) },
+  })
+  const base = '/api/claude/conversations'
+  for (const [method, path, result] of [
+    ['GET', base, [conversation]], ['GET', base + '/' + nativeId + '?limit=12', history],
+    ['POST', base + '/' + nativeId + '/adopt', session], ['POST', base + '/' + nativeId + '/open', open],
+    ['POST', '/api/sessions/' + sessionId + '/share', { session, ...open }],
+    ['GET', base + '/' + nativeId + '/holders', holders],
+  ] as const) {
+    const callCount = calls.length
+    const denied = await request(method, path, 'codex')
+    assert.equal(denied.status, 403)
+    assert.equal(JSON.parse(denied.body).error.code, 'forbidden')
+    assert.equal(calls.length, callCount)
+    const response = await request(method, path)
+    assert.equal(response.status, 200)
+    assert.deepEqual(await response.json(), result)
+  }
+  assert.deepEqual(calls, [['list'], ['history', nativeId, 12], ['adopt', nativeId, 'owner'], ['open', nativeId], ['share', sessionId], ['holders', nativeId]])
+  // A holder read is a GET; POSTing to it is no route at all.
+  assert.equal((await request('POST', base + '/' + nativeId + '/holders')).status, 404)
+  for (const invalidId of ['not-an-id', '%ZZ', 'a%2Fb']) {
+    for (const [method, path] of [
+      ['GET', base + '/' + invalidId], ['POST', base + '/' + invalidId + '/adopt'],
+      ['POST', base + '/' + invalidId + '/open'], ['POST', '/api/sessions/' + invalidId + '/share'],
+      ['GET', base + '/' + invalidId + '/holders'],
+    ]) {
+      const response = await request(method, path)
+      assert.equal(response.status, 400)
+      assert.equal(JSON.parse(response.body).error.code, 'bad_request')
+    }
+  }
+  assert.equal((await request('GET', base + '/' + nativeId + '?limit=-1')).status, 400)
+  assert.equal(calls.length, 6)
+  const unknown = base + '/00000000-0000-4000-8000-000000000000'
+  for (const [method, path] of [['GET', unknown], ['POST', unknown + '/open']]) {
+    const missing = await request(method, path)
+    assert.equal(missing.status, 404)
+    assert.equal(JSON.parse(missing.body).error.code, 'session_not_found')
+  }
+  held = true
+  for (const path of [base + '/' + nativeId + '/open', '/api/sessions/' + sessionId + '/share']) {
+    const conflict = await request('POST', path)
+    assert.equal(conflict.status, 409)
+    assert.deepEqual(JSON.parse(conflict.body).error, { code: 'conflict', message: 'Held by CLI pid 29' })
+  }
+})
+
+test('Claude park routes require the owner, validate IDs and text, and return the recovered draft on DELETE', async () => {
+  const { createHttpHandler } = await import('./http.js')
+  const sessionId = 'ses_0123456789ab'
+  const text = '  parked\nmessage  '
+  const parked = { id: sessionId, parkedPrompt: { text, parkedAt: 123, error: null } }
+  const calls: unknown[][] = []
+  let saved: string | null = null
+  const hub = {
+    descriptors: [],
+    async parkPrompt(id: string, draft: string) { calls.push(['park', id, draft]); saved = draft; return parked },
+    async unparkPrompt(id: string) {
+      calls.push(['unpark', id])
+      const answer = { text: saved }
+      saved = null
+      return answer
+    },
+  }
+  const handler = createHttpHandler({
+    core: { hub, logger: testLogger } as unknown as TridentCore,
+    cwdDefault: process.cwd(), version: 'test', webDist: null, token: 'owner-test',
+  })
+  const request = (method: string, id = sessionId, body?: string, caller?: string) => dispatchInMemory(handler, {
+    method, path: '/api/sessions/' + id + '/park', body,
+    headers: { authorization: 'Bearer owner-test', 'content-type': 'application/json', ...(caller ? { 'x-trident-caller': caller } : {}) },
+  })
+  for (const method of ['POST', 'DELETE']) {
+    const denied = await request(method, sessionId, undefined, 'codex')
+    assert.equal(denied.status, 403)
+    assert.equal(JSON.parse(denied.body).error.code, 'forbidden')
+    for (const invalid of ['ses_abc', 'ses_0123456789ag', '0d9982ed-c8ba-4570-a73e-66ce32478442', '%ZZ', 'a%2Fb']) {
+      const response = await request(method, invalid, JSON.stringify({ text }))
+      assert.equal(response.status, 400)
+      assert.equal(JSON.parse(response.body).error.code, 'bad_request')
+    }
+  }
+  for (const body of [undefined, '{', '[]', 'null', '{}', '{"text":42}', '{"text":"  "}']) {
+    const response = await request('POST', sessionId, body)
+    assert.equal(response.status, 400)
+    assert.equal(JSON.parse(response.body).error.code, 'bad_request')
+  }
+  assert.deepEqual(calls, [])
+  const stored = await request('POST', sessionId, JSON.stringify({ text }))
+  assert.equal(stored.status, 200)
+  assert.deepEqual(await stored.json(), parked)
+  for (const expected of [text, null]) {
+    const recovered = await request('DELETE')
+    assert.equal(recovered.status, 200)
+    assert.deepEqual(await recovered.json(), { text: expected })
+  }
+  assert.deepEqual(calls, [['park', sessionId, text], ['unpark', sessionId], ['unpark', sessionId]])
+})
 
 test('desktop routes return 400 on malformed URL encoding, preserve content-type rules and return 413 on oversized bodies', { timeout: 10_000 }, async t => {
   const root = mkdtempSync(join(tmpdir(), 'trident-desktop-http-bounds-'))
@@ -601,7 +797,7 @@ test('explicit Claude probe cancels the pending process check on disconnect and 
     writeFileSync(join(directory, 'listener.json'), JSON.stringify({ version: 2, nativeId, hook, nativeParent, status: 'listening',
       heartbeatAt: now, expiresAt: now + 60 }))
     const req = Object.assign(new PassThrough(), { method: 'POST', url: `/api/desktop/endpoints/${endpoint.id}/probe`,
-      headers: { authorization: 'Bearer ' + key }, socket: { localPort: 4317 } }) as unknown as IncomingMessage
+      headers: { authorization: 'Bearer ' + key, host: '127.0.0.1:4317' }, socket: { localPort: 4317 } }) as unknown as IncomingMessage
     const { res } = createMockResponse()
     const calls: number[] = []
     let aborted = false

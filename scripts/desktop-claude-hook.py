@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
 """Session-scoped Claude asyncRewake hook with an observable native-process lease."""
+import time
+
+# Capture the invocation before imports, identity checks or a competing writer can delay this event.
+HOOK_EVENT_AT = time.time()
+
 import argparse
 import contextlib
 import errno
@@ -11,38 +16,17 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
-import tempfile
 import threading
-import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import desktop_claude_wake as wake
+from desktop_claude_wake import save_record
 
 
 def read_record(path):
     if path.is_symlink() or not path.is_file() or path.stat().st_size > 16384:
         return {}
     return json.loads(path.read_text())
-
-
-def save_record(path, value):
-    path = Path(path)
-    if path.is_symlink():
-        raise ValueError('Hook state cannot be a symlink')
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode='w', encoding='utf-8', dir=path.parent,
-            prefix=path.name + '.', suffix='.tmp', delete=False
-        ) as stream:
-            temporary = Path(stream.name)
-            os.chmod(temporary, 0o600)
-            json.dump(value, stream)
-        os.replace(temporary, path)
-    except BaseException:
-        if temporary is not None:
-            try:
-                temporary.unlink(missing_ok=True)
-            except OSError:
-                pass
-        raise
 
 
 def process_identity(pid):
@@ -79,8 +63,8 @@ def native_parent():
     return None
 
 
-def valid_native_event(payload, control, box, legacy):
-    if not legacy.valid_scope(box, payload, control):
+def valid_native_event(payload, control, box):
+    if not wake.valid_scope(box, payload, control):
         return False
     if payload['hook_event_name'] == 'ConfigChange':
         if payload.get('source') != 'local_settings':
@@ -135,7 +119,8 @@ def activity_lock(root, timeout=5.0):
         os.close(fd)
 
 
-def record_activity(root, payload, parent, timeout=None):
+def record_activity(root, payload, parent, timeout=None, *, event_at=None):
+    event_at = time.time() if event_at is None else event_at
     root = Path(root)
     path = root / 'activity.json'
     event = payload['hook_event_name']
@@ -143,13 +128,28 @@ def record_activity(root, payload, parent, timeout=None):
     try:
         with activity_lock(root, timeout=lock_timeout):
             previous = read_record(path) if path.exists() else {}
-            if not isinstance(previous, dict):
+            if not isinstance(previous, dict) or previous.get('nativeId') != payload['session_id']:
                 previous = {}
-            state = {'UserPromptSubmit': 'busy', 'Stop': 'idle', 'SessionStart': 'idle', 'SessionEnd': 'offline'}.get(event)
-            if state is None:
-                state = previous.get('state', 'idle') if previous.get('nativeId') == payload['session_id'] else 'idle'
-            save_record(path, {'nativeId': payload['session_id'], 'state': state, 'event': event,
-                               'nativeParent': parent, 'updatedAt': time.time()})
+            updated = previous.get('updatedAt')
+            last_stop = previous.get('lastStopAt', updated if previous.get('event') == 'Stop' else None)
+            if type(last_stop) not in (float, int) or not math.isfinite(last_stop):
+                last_stop = None
+            advances_stop = event == 'Stop' and (last_stop is None or event_at > last_stop)
+            if type(updated) in (float, int) and math.isfinite(updated) and updated > event_at:
+                # Lock acquisition can lag a newer event. Only the independent Stop history may advance.
+                if not advances_stop:
+                    return True
+                activity = previous
+            else:
+                state = {'UserPromptSubmit': 'busy', 'Stop': 'idle', 'SessionStart': 'idle', 'SessionEnd': 'offline'}.get(
+                    event, previous.get('state', 'idle'))
+                activity = {'nativeId': payload['session_id'], 'state': state, 'event': event,
+                            'nativeParent': parent, 'updatedAt': event_at}
+            if advances_stop:
+                last_stop = event_at
+            if last_stop is not None:
+                activity['lastStopAt'] = last_stop
+            save_record(path, activity)
         return True
     except _ActivityLockTimeout as exc:
         print('Trident Claude activity lock timeout: ' + str(exc), file=sys.stderr)
@@ -157,7 +157,7 @@ def record_activity(root, payload, parent, timeout=None):
 
 
 def watch_lease(root, native_id, parent, stopped, seconds, interval=2, on_parent_lost=None):
-    """Publish only while this hook owns the legacy listener, and stop orphan hooks."""
+    """Publish only while this hook owns the listener, and stop orphan hooks."""
     deadline = time.time() + seconds
     own = None
     while not stopped.is_set():
@@ -239,33 +239,28 @@ def main():
     parser.add_argument('--state', required=True)
     parser.add_argument('--native-id', required=True)
     parser.add_argument('--cwd', required=True)
-    parser.add_argument('--legacy-root', required=True)
+    parser.add_argument('--legacy-root', help=argparse.SUPPRESS)
     parser.add_argument('--seconds', type=float, default=86400)
     args = parser.parse_args()
     if not 1 <= args.seconds <= 86400:
         raise ValueError('Invalid listener duration')
     os.umask(0o077)
-    sys.path.insert(0, str(Path(args.legacy_root) / 'runtime'))
-    from peer_bridge import Mailbox
-    import peer_wake as legacy
-    # Extend only this process, preserving the pairing runtime and genuine event identity.
-    legacy.EVENTS = legacy.EVENTS | {'ConfigChange', 'SessionEnd'}
     raw = sys.stdin.read(262145)
     if len(raw) > 262144:
         raise ValueError('Hook input too large')
     payload = json.loads(raw)
     root = Path(args.state)
-    box = Mailbox(root, 'claude')
+    box = wake.Mailbox(root)
     try:
         control = read_record(root / '.peer-mailbox/wake-control.json')
         if control.get('session_id') != args.native_id or Path(control['claude_cwd']).resolve() != Path(args.cwd).resolve():
             return 0
-        if not valid_native_event(payload, control, box, legacy):
+        if not valid_native_event(payload, control, box):
             return 0
         parent = native_parent()
         if not parent:
             return 0
-        if not record_activity(root, payload, parent):
+        if not record_activity(root, payload, parent, event_at=HOOK_EVENT_AT):
             return 0
     finally:
         box.close()
@@ -312,7 +307,7 @@ def main():
     watcher.start()
     try:
         try:
-            result = legacy.listen(root, payload, args.seconds)
+            result = wake.listen(root, payload, args.seconds)
             return 0 if parent_lost.is_set() else result
         except SystemExit as exc:
             if parent_lost.is_set() and (exc.code is None or exc.code == 0):

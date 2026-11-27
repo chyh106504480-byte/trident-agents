@@ -10,60 +10,13 @@ import sys
 import tempfile
 import threading
 import time
-import types
+import sqlite3
 import unittest
 
 sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location('trident_hook', Path(__file__).with_name('desktop-claude-hook.py'))
 hook = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(hook)
-
-
-def load_legacy_runtime():
-    legacy_env = os.environ.get('TRIDENT_DESKTOP_LEGACY_ROOT')
-    if legacy_env:
-        runtime_dir = Path(legacy_env) / 'runtime'
-        if (runtime_dir / 'peer_wake.py').is_file() and (runtime_dir / 'peer_bridge.py').is_file():
-            sys.path.insert(0, str(runtime_dir))
-            import peer_wake as real_peer_wake
-            from peer_bridge import Mailbox as real_mailbox
-            return real_peer_wake, real_mailbox
-
-    class StubMailbox:
-        def __init__(self, root, role):
-            self.root = Path(root)
-            self.role = role
-            self.session_id = None
-            (self.root / '.peer-mailbox').mkdir(parents=True, exist_ok=True)
-
-        def bind_session(self, session_id):
-            self.session_id = session_id
-
-        def close(self):
-            pass
-
-    stub_peer_wake = types.SimpleNamespace(EVENTS={'SessionStart', 'UserPromptSubmit', 'Stop'})
-
-    def stub_valid_scope(box, payload, control):
-        if not control.get('enabled'):
-            return False
-        if payload.get('hook_event_name') not in stub_peer_wake.EVENTS:
-            return False
-        if payload.get('agent_id'):
-            return False
-        if payload.get('session_id') != control.get('session_id') or payload.get('session_id') != box.session_id:
-            return False
-        cwd = payload.get('cwd')
-        claude_cwd = control.get('claude_cwd')
-        if not isinstance(cwd, str) or not isinstance(claude_cwd, str):
-            return False
-        return Path(cwd).resolve() == Path(claude_cwd).resolve()
-
-    stub_peer_wake.valid_scope = stub_valid_scope
-    return stub_peer_wake, StubMailbox
-
-
-peer_wake, Mailbox = load_legacy_runtime()
 
 
 def _can_run_ps():
@@ -112,11 +65,10 @@ class NativeHookTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix='trident-hook-test-')
         self.root = Path(self.temp.name)
         self.native_id = '00000000-0000-4000-8000-000000000001'
-        self.box = Mailbox(self.root, 'claude')
+        self.box = hook.wake.Mailbox(self.root)
         self.box.bind_session(self.native_id)
         self.control = {'version': 1, 'enabled': True, 'session_id': self.native_id, 'claude_cwd': str(self.root)}
         self.payload = {'session_id': self.native_id, 'cwd': str(self.root), 'hook_event_name': 'ConfigChange', 'source': 'local_settings', 'file_path': str(self.root / '.claude/settings.local.json')}
-        peer_wake.EVENTS = peer_wake.EVENTS | {'ConfigChange', 'SessionEnd'}
 
     def tearDown(self):
         hook.subprocess.run = self._real_subprocess_run
@@ -124,9 +76,75 @@ class NativeHookTests(unittest.TestCase):
         self.temp.cleanup()
 
     def test_real_config_change_scope_keeps_native_id_and_rejects_other_sources(self):
-        self.assertTrue(hook.valid_native_event(self.payload, self.control, self.box, peer_wake))
+        self.assertTrue(hook.valid_native_event(self.payload, self.control, self.box))
         for replacement in [{'session_id': 'another'}, {'source': 'user_settings'}, {'file_path': '/tmp/other.json'}, {'agent_id': 'subagent'}]:
-            self.assertFalse(hook.valid_native_event({**self.payload, **replacement}, self.control, self.box, peer_wake))
+            self.assertFalse(hook.valid_native_event({**self.payload, **replacement}, self.control, self.box))
+
+    def test_existing_mailbox_wakes_once_with_only_unread_mail_ids(self):
+        root = self.root / 'old-endpoint'
+        directory = root / '.peer-mailbox'
+        directory.mkdir(parents=True)
+        # Independent fixture from the original bridge DDL, including its additional table.
+        with contextlib.closing(sqlite3.connect(directory / 'messages.sqlite3')) as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS messages (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    id TEXT NOT NULL UNIQUE,
+                    from_peer TEXT NOT NULL CHECK (from_peer IN ('codex', 'claude')),
+                    to_peer TEXT NOT NULL CHECK (to_peer IN ('codex', 'claude')),
+                    subject TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL,
+                    reply_to TEXT REFERENCES messages(id), read_at TEXT, request_id TEXT NOT NULL,
+                    CHECK (from_peer <> to_peer), UNIQUE (from_peer, request_id));
+                CREATE INDEX IF NOT EXISTS messages_inbox ON messages (to_peer, read_at, seq);
+                CREATE TABLE IF NOT EXISTS primary_sessions (
+                    peer TEXT PRIMARY KEY, session_id TEXT NOT NULL, bound_at TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS hook_hints (peer TEXT NOT NULL, session_id TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL, hinted_at REAL NOT NULL, PRIMARY KEY (peer, session_id));
+            """)
+            db.execute("INSERT INTO primary_sessions VALUES ('claude', ?, 'before')", (self.native_id,))
+            for mid, timestamp in [('read', 'before'), ('fresh', None)]:
+                db.execute("""INSERT INTO messages(id, from_peer, to_peer, subject, body, created_at, read_at, request_id)
+                           VALUES (?, 'codex', 'claude', 'subject', 'secret body', 'before', ?, ?)""",
+                           ('uuid-' + mid, timestamp, 'mail-' + mid))
+            db.commit()
+        (directory / 'wake-control.json').write_text(json.dumps({**self.control, 'inbox_command': 'local-command inbox'}))
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(hook.wake.listen(root, self.payload, 1), 2)
+            state = json.loads((directory / 'wake-state.json').read_text())
+            self.assertEqual((state['after_seq'], state['message_ids']), (2, ['uuid-fresh']))
+            self.assertEqual(hook.wake.listen(root, self.payload, 0.02, 0.01), 0)
+        prompt = stderr.getvalue()
+        self.assertEqual(prompt.count('mail-fresh'), 1)
+        for expected in ['local-command inbox', 'trident_chat_inbox', 'next page', 'read and accepted',
+                         'automatically after this turn ends', 'explicitly ACK it by mail ID']:
+            self.assertIn(expected, prompt)
+        for private in ['mail-read', 'uuid-', 'secret body', 'peer_inbox']:
+            self.assertNotIn(private, prompt)
+        self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+        self.assertEqual((directory / 'messages.sqlite3').stat().st_mode & 0o777, 0o600)
+
+    def test_mailbox_refuses_symlinks_and_non_regular_files(self):
+        root = self.root / 'endpoint'
+        root.mkdir()
+        folder = root / '.peer-mailbox'
+        folder.symlink_to(self.root)
+        with self.assertRaises(ValueError):
+            hook.wake.Mailbox(root)
+        folder.unlink()
+        folder.mkdir()
+        target = self.root / 'outside'
+        for name in ['messages.sqlite3', 'messages.sqlite3-wal']:
+            path = folder / name
+            path.symlink_to(target)
+            with self.assertRaises(ValueError):
+                hook.wake.Mailbox(root)
+            path.unlink()
+            os.mkfifo(path)
+            with self.assertRaises(ValueError):
+                hook.wake.Mailbox(root)
+            path.unlink()
+        self.assertFalse(target.exists())
 
     def test_config_change_preserves_busy_activity(self):
         parent = hook.process_identity(os.getpid())
@@ -136,6 +154,52 @@ class NativeHookTests(unittest.TestCase):
         self.assertEqual(json.loads((self.root / 'activity.json').read_text())['state'], 'busy')
         hook.record_activity(self.root, {**self.payload, 'hook_event_name': 'Stop'}, parent)
         self.assertEqual(json.loads((self.root / 'activity.json').read_text())['state'], 'idle')
+
+    def test_last_stop_survives_next_events_only_for_same_native_session(self):
+        def record(event, native_id):
+            hook.record_activity(self.root, {**self.payload, 'session_id': native_id, 'hook_event_name': event}, {})
+            return json.loads((self.root / 'activity.json').read_text())
+
+        stop = record('Stop', self.native_id)
+        self.assertEqual(stop['lastStopAt'], stop['updatedAt'])
+        for event in ['UserPromptSubmit', 'ConfigChange', 'SessionEnd']:
+            activity = record(event, self.native_id)
+            self.assertEqual(activity['lastStopAt'], stop['updatedAt'])
+            self.assertEqual(activity['event'], event)
+        self.assertNotIn('lastStopAt', record('SessionStart', 'another-session'))
+
+    def test_delayed_stop_advances_stop_time_and_preserves_newer_busy_record(self):
+        path = self.root / 'activity.json'
+        stop = {**self.payload, 'hook_event_name': 'Stop'}
+        prompt = {**self.payload, 'hook_event_name': 'UserPromptSubmit'}
+        hook.record_activity(self.root, stop, {'pid': 1}, event_at=10)
+        hook.record_activity(self.root, prompt, {'pid': 3}, event_at=30)
+        busy = json.loads(path.read_text())
+        self.assertEqual(busy['state'], 'busy')
+        hook.record_activity(self.root, stop, {'pid': 2}, event_at=20)
+        self.assertEqual(json.loads(path.read_text()), {**busy, 'lastStopAt': 20})
+        hook.record_activity(self.root, {**self.payload, 'hook_event_name': 'SessionEnd'}, {}, event_at=25)
+        self.assertEqual(json.loads(path.read_text()), {**busy, 'lastStopAt': 20})
+
+    def test_stop_waiting_on_activity_lock_predates_next_read_and_cannot_regress_newer_stop(self):
+        parent = {'pid': 2}
+        stop = {**self.payload, 'hook_event_name': 'Stop'}
+        for newer_stop in [False, True]:
+            with hook.activity_lock(self.root):
+                worker = self._spawn_record_activity_worker(stop, parent, report_lock_wait=True)
+                self.addCleanup(self._close_proc, worker)
+                self._readline_with_timeout(worker, 'LOCK_WAIT')
+                read_at = time.time()
+                if newer_stop:
+                    # A newer Stop already owns the lock and commits before the delayed writer.
+                    hook.save_record(self.root / 'activity.json', {'nativeId': self.native_id, 'event': 'Stop',
+                                     'updatedAt': read_at, 'lastStopAt': read_at})
+            self.assertEqual(worker.wait(4), 0)
+            last_stop = json.loads((self.root / 'activity.json').read_text())['lastStopAt']
+            if newer_stop:
+                self.assertEqual(last_stop, read_at)
+            else:
+                self.assertLessEqual(last_stop, read_at)
 
     def test_process_generation_rejects_pid_reuse(self):
         parent = hook.process_identity(os.getpid())
@@ -318,45 +382,7 @@ class NativeHookTests(unittest.TestCase):
             child.wait(2)
         child.stdin.close()
 
-    def _write_stub_legacy_runtime(self, legacy_dir, ignore_sigterm=False):
-        runtime_dir = legacy_dir / 'runtime'
-        runtime_dir.mkdir(parents=True, exist_ok=True)
-        (runtime_dir / 'peer_bridge.py').write_text(
-            'from pathlib import Path\n'
-            'class Mailbox:\n'
-            '    def __init__(self, root, role):\n'
-            '        self.root = Path(root)\n'
-            '        (self.root / ".peer-mailbox").mkdir(parents=True, exist_ok=True)\n'
-            '    def bind_session(self, session_id):\n'
-            '        self.session_id = session_id\n'
-            '    def close(self):\n'
-            '        pass\n'
-        )
-        (runtime_dir / 'peer_wake.py').write_text(
-            'import json, os, signal, time\n'
-            'from pathlib import Path\n'
-            'EVENTS = {"SessionStart", "UserPromptSubmit", "Stop"}\n'
-            'def valid_scope(box, payload, control):\n'
-            '    return payload.get("session_id") == control.get("session_id")\n'
-            'def listen(root, payload, seconds):\n'
-            '    root = Path(root)\n'
-            '    state_path = root / ".peer-mailbox/wake-state.json"\n'
-            '    state_path.write_text(json.dumps({"pid": os.getpid(), "status": "listening"}))\n'
-            f'    if {ignore_sigterm!r}:\n'
-            '        signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
-            '    try:\n'
-            '        deadline = time.monotonic() + seconds\n'
-            '        while time.monotonic() < deadline:\n'
-            '            time.sleep(0.05)\n'
-            '    finally:\n'
-            '        state_path.write_text(json.dumps({"pid": os.getpid(), "status": "stopped"}))\n'
-            '        (root / "legacy-cleaned.txt").write_text("cleaned")\n'
-            '    return 0\n'
-        )
-
     def _run_hook_subprocess(self, ignore_sigterm=False, shutdown_timeout='4', block_lease_write=False, fail_lease_write=False):
-        legacy_dir = self.root / 'legacy'
-        self._write_stub_legacy_runtime(legacy_dir, ignore_sigterm=ignore_sigterm)
         (self.root / '.peer-mailbox/wake-control.json').write_text(json.dumps(self.control))
         hook_marker = self.root / 'hook-started'
         dummy_parent = None
@@ -397,6 +423,13 @@ class NativeHookTests(unittest.TestCase):
                 '            raise OSError("simulated lease write failure")\n'
                 '        return real_save(path, value)\n'
                 '    mod.save_record = failing_save\n'
+                'if os.environ.get("TEST_IGNORE_SIGTERM") == "1":\n'
+                '    import signal\n'
+                '    original_listen = mod.wake.listen\n'
+                '    def stubborn_listener(*args):\n'
+                '        signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+                '        return original_listen(*args)\n'
+                '    mod.wake.listen = stubborn_listener\n'
                 'parent = json.loads(sys.stdin.readline())\n'
                 'mod.native_parent = lambda: parent\n'
                 'sys.argv = ["desktop-claude-hook.py", "--state", sys.argv[2], "--native-id", sys.argv[3], "--cwd", sys.argv[4], "--legacy-root", sys.argv[5], "--seconds", "20"]\n'
@@ -409,13 +442,14 @@ class NativeHookTests(unittest.TestCase):
                 'TEST_HOOK_PAYLOAD': json.dumps({**self.payload, 'hook_event_name': 'SessionStart'}),
                 'TRIDENT_HOOK_SHUTDOWN_TIMEOUT': shutdown_timeout,
                 'TEST_STUB_PS': '0' if CAN_RUN_PS else '1',
+                'TEST_IGNORE_SIGTERM': '1' if ignore_sigterm else '0',
                 'TEST_BLOCK_LEASE_WRITE': '1' if block_lease_write else '0',
                 'TEST_FAIL_LEASE_WRITE': '1' if fail_lease_write else '0',
             }
             hook_spawned = time.monotonic()
             hook_proc = subprocess.Popen(
                 [sys.executable, '-I', '-c', harness, str(Path(__file__).with_name('desktop-claude-hook.py')),
-                 str(self.root), self.native_id, str(self.root), str(legacy_dir)],
+                 str(self.root), self.native_id, str(self.root), str(self.root / 'absent-old-runtime')],
                 env=env,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
@@ -475,7 +509,6 @@ class NativeHookTests(unittest.TestCase):
 
     def test_parent_loss_runs_graceful_cleanup_before_exit(self):
         self._run_hook_subprocess(ignore_sigterm=False)
-        self.assertTrue((self.root / 'legacy-cleaned.txt').exists())
         self.assertEqual(json.loads((self.root / '.peer-mailbox/wake-state.json').read_text())['status'], 'stopped')
         lease = json.loads((self.root / 'listener.json').read_text())
         self.assertEqual(lease['status'], 'parent_lost')
@@ -526,12 +559,12 @@ class NativeHookTests(unittest.TestCase):
     def test_parent_loss_exits_within_bound_when_lease_write_blocks(self):
         self._run_hook_subprocess(ignore_sigterm=False, shutdown_timeout='0.2', block_lease_write=True)
         self.assertLess(self.last_shutdown_seconds, 5.0)
-        self.assertTrue((self.root / 'legacy-cleaned.txt').exists())
+        self.assertEqual(json.loads((self.root / '.peer-mailbox/wake-state.json').read_text())['status'], 'stopped')
 
     def test_parent_loss_exits_within_bound_when_lease_write_raises(self):
         _stdout, stderr_data = self._run_hook_subprocess(ignore_sigterm=False, shutdown_timeout='0.2', fail_lease_write=True)
         self.assertLess(self.last_shutdown_seconds, 5.0)
-        self.assertTrue((self.root / 'legacy-cleaned.txt').exists())
+        self.assertEqual(json.loads((self.root / '.peer-mailbox/wake-state.json').read_text())['status'], 'stopped')
         self.assertIn('simulated lease write failure', stderr_data)
 
     def _spawn_record_activity_worker(self, payload, parent, pause_on_read=False, report_lock_wait=False):
@@ -708,8 +741,6 @@ class NativeHookTests(unittest.TestCase):
             self.assertIn('Trident Claude activity lock timeout', direct_result.stderr)
             self.assertEqual(json.loads((self.root / 'activity.json').read_text())['state'], 'idle')
 
-            legacy_dir = self.root / 'legacy'
-            self._write_stub_legacy_runtime(legacy_dir)
             (self.root / '.peer-mailbox/wake-control.json').write_text(json.dumps(self.control))
             harness = (
                 'import importlib.util, io, json, os, sys\n'
@@ -726,7 +757,7 @@ class NativeHookTests(unittest.TestCase):
             started = time.monotonic()
             result = subprocess.run(
                 [sys.executable, '-I', '-c', harness, str(Path(__file__).with_name('desktop-claude-hook.py')),
-                 str(self.root), self.native_id, str(self.root), str(legacy_dir)],
+                 str(self.root), self.native_id, str(self.root), str(self.root / 'absent-old-runtime')],
                 env={
                     **os.environ,
                     'TEST_PARENT_IDENTITY': json.dumps(parent),
@@ -764,7 +795,7 @@ class NativeHookTests(unittest.TestCase):
             started = time.monotonic()
             prompt_result = subprocess.run(
                 [sys.executable, '-I', '-c', prompt_harness, str(Path(__file__).with_name('desktop-claude-hook.py')),
-                 str(self.root), self.native_id, str(self.root), str(legacy_dir)],
+                 str(self.root), self.native_id, str(self.root), str(self.root / 'absent-old-runtime')],
                 env={
                     **os.environ,
                     'TEST_PARENT_IDENTITY': json.dumps(parent),
@@ -785,7 +816,6 @@ class NativeHookTests(unittest.TestCase):
             self.assertFalse((self.root / 'watcher-started.txt').exists())
             self.assertFalse((self.root / '.peer-mailbox/wake-state.json').exists())
             self.assertFalse((self.root / 'listener.json').exists())
-            self.assertFalse((self.root / 'legacy-cleaned.txt').exists())
         finally:
             if holder.poll() is None:
                 holder.stdin.close()

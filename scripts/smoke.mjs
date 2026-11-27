@@ -177,7 +177,8 @@ try {
   const tagged = await req('PATCH', `/api/sessions/${s.id}`, {
     tags: [' pinned ', 'archived', 'pinned', ' '],
   })
-  JSON.stringify(tagged?.tags) === JSON.stringify(['pinned', 'archived'])
+  // The hub keeps its own opened-by:owner tag on a session the owner opened, whatever PATCH sends.
+  JSON.stringify(tagged?.tags) === JSON.stringify(['pinned', 'archived', 'opened-by:owner'])
     ? ok('PATCH tags returns trimmed, de-duplicated tags')
     : no('PATCH tags did not return the stored tags', JSON.stringify(tagged).slice(0, 200))
 
@@ -189,7 +190,7 @@ try {
   } catch (e) {
     const unchanged = await req('GET', `/api/sessions/${s.id}`)
     const rejected = /→ 400 /.test(e.message)
-    if (rejected && JSON.stringify(unchanged?.tags) === JSON.stringify(['pinned', 'archived'])) {
+    if (rejected && JSON.stringify(unchanged?.tags) === JSON.stringify(['pinned', 'archived', 'opened-by:owner'])) {
       ok('invalid tags are rejected with 400 and do not change the session')
     } else {
       no('invalid tags status or persistence', e.message)
@@ -200,7 +201,7 @@ try {
     title: '标题和标签一起改',
     tags: ['pinned'],
   })
-  titleAndTags?.title === '标题和标签一起改' && JSON.stringify(titleAndTags?.tags) === JSON.stringify(['pinned'])
+  titleAndTags?.title === '标题和标签一起改' && JSON.stringify(titleAndTags?.tags) === JSON.stringify(['pinned', 'opened-by:owner'])
     ? ok('PATCH updates title and tags together')
     : no('PATCH did not update title and tags together', JSON.stringify(titleAndTags).slice(0, 200))
 

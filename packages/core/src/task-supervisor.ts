@@ -14,6 +14,7 @@ import type {
   OrgView,
   QuotaHold,
   QuotaUsage,
+  SessionRecord,
   StoredEvent,
   TaskAttentionReason,
   TaskCreateRequest,
@@ -871,10 +872,9 @@ export function createTaskSupervisor(opts: TaskSupervisorOptions): TaskSuperviso
     }
   }
 
-  const canContinueReviewSession = (agentId: string, sessionId: string): boolean => {
-    const transport = opts.hub.descriptors.find((descriptor) => descriptor.id === agentId)?.transport
-    const record = sessionRecord(sessionId)
+  const canContinueSession = (record: SessionRecord | null): boolean => {
     if (record === null) return false
+    const transport = opts.hub.descriptors.find((descriptor) => descriptor.id === record.agentId)?.transport
     // Codex and Antigravity spawn one process per turn; without a stored resumeId, the next turn starts a fresh conversation.
     if (transport === 'codex-exec' || transport === 'antigravity-exec') {
       return typeof record.resumeId === 'string' && record.resumeId.trim().length > 0
@@ -1285,6 +1285,17 @@ export function createTaskSupervisor(opts: TaskSupervisorOptions): TaskSuperviso
     const context = promptContext(requireTask(task.id), org)
     const attention = rememberedAttention.get(task.id)
     const promptTask = purpose === 'revise' && attention !== undefined ? { ...task, attention } : task
+    const buildRevisePrompt = (targetSessionId: string, diff: string | null, context: TaskPromptContext): string => {
+      const completed = detail.steps.some((entry) => entry.kind === 'implement' && entry.status === 'passed' && entry.sessionId === targetSessionId)
+      // A reusable hub session may never have delivered the assignment to its runtime.
+      const record = sessionRecord(targetSessionId)
+      const canContinue = completed && !!record?.externalId && canContinueSession(record)
+      const note = latestDecision?.decision?.note ?? null
+      if (canContinue) return revisePrompt(promptTask, org.project, note, diff, context)
+      const previous = detail.steps.findLast((entry) => entry.cycle === task.cycle - 1 && entry.kind !== 'decision')
+      const previousFailure = previous?.status === 'failed' ? previous.error ?? previous.summary : undefined
+      return revisePrompt(promptTask, org.project, note, diff, { ...context, includeAssignment: true, previousFailure })
+    }
     let prompt = purpose === 'resume'
       ? leadResumePrompt(requireTask(task.id), org)
       : purpose === 'first'
@@ -1293,7 +1304,7 @@ export function createTaskSupervisor(opts: TaskSupervisorOptions): TaskSuperviso
           ? repairPrompt(task, latestGate, context)
           : purpose === 'rework' && latestReview !== undefined
             ? reworkPrompt(task, latestReview, context)
-            : revisePrompt(promptTask, org.project, latestDecision?.decision?.note ?? null, diffForNewSession, context)
+            : buildRevisePrompt(sessionId, diffForNewSession, context)
 
     let result = await runTurn(task.id, sessionId, prompt, task.limits, signal, task.model)
     if (purpose === 'revise') rememberedAttention.delete(task.id)
@@ -1326,7 +1337,7 @@ export function createTaskSupervisor(opts: TaskSupervisorOptions): TaskSuperviso
         sessionId = await openWorkerSession(requireTask(task.id), signal)
         step = await changeStep(task.id, step, { sessionId })
         prompt = purpose === 'resume' ? leadResumePrompt(requireTask(task.id), org)
-          : revisePrompt(promptTask, org.project, latestDecision?.decision?.note ?? null, diffForNewSession, promptContext(requireTask(task.id), org))
+          : buildRevisePrompt(sessionId, diffForNewSession, promptContext(requireTask(task.id), org))
         result = await runTurn(task.id, sessionId, prompt, task.limits, signal, task.model)
       } catch (error) {
         result = signal.aborted
@@ -1615,7 +1626,7 @@ export function createTaskSupervisor(opts: TaskSupervisorOptions): TaskSuperviso
         const retryContext = promptContext(requireTask(task.id), org)
         // Only send the short retry prompt when the backing runtime can actually resume this conversation;
         // otherwise the next turn starts a fresh conversation and needs the full review prompt.
-        const retryPrompt = canContinueReviewSession(reviewerId, sessionId)
+        const retryPrompt = canContinueSession(sessionRecord(sessionId))
           ? reviewRetryPrompt(retryContext)
           : reviewPrompt(
             requireTask(task.id),

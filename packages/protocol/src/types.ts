@@ -31,6 +31,8 @@ export type AgentDescriptor = {
    * all — and a single "ask" policy in the UI read as though they matched.
    */
   fileAccess?: string
+  /** True when this backend accepts image blocks in user prompts. */
+  acceptsImages?: boolean
   transport: TransportKind
   command: string
   args: string[]
@@ -162,6 +164,19 @@ export type SessionRecord = {
    * its next message.
    */
   resumeId?: string | null
+  /**
+   * A message the owner parked on a `claude:shared` session (「等它空了再发」): the hub sends it
+   * once no other process holds the conversation (contract §11). Absent or null when none.
+   */
+  parkedPrompt?: ParkedPrompt | null
+}
+
+/** A message waiting on a shared Claude session until nobody else holds the conversation. */
+export type ParkedPrompt = {
+  text: string
+  parkedAt: number
+  /** Why the hub stopped trying to send it; null while it still waits. */
+  error: string | null
 }
 
 /** Options accepted when opening a session on an agent. */
@@ -200,6 +215,9 @@ export type McpServerSpec =
   | { type: 'http'; name: string; url: string; headers?: { name: string; value: string }[] }
 
 // ── content ─────────────────────────────────────────────────────────────────
+
+/** An attached image with raw base64 data and no data URI prefix. */
+export type ImageInput = { mimeType: string; data: string }
 
 /** The content shapes Trident carries between agents. */
 export type ContentBlock =
@@ -456,6 +474,59 @@ export type SearchHit = {
   at: number
   role: 'user' | 'assistant' | 'thought' | 'tool' | 'system'
   excerpt: string
+}
+
+/**
+ * Tag the hub keeps on a Claude session it shares with Claude Code desktop: the hub never
+ * holds its process between turns and refuses a turn while another process holds it.
+ */
+export const CLAUDE_SHARED_TAG = 'claude:shared'
+
+/** A live Claude Code process holding a conversation, from `~/.claude/sessions/<pid>.json`. */
+export type ClaudeHolder = {
+  pid: number
+  /** `claude-desktop`, `sdk-ts`, `cli`, …; null when the entry does not say. */
+  entrypoint: string | null
+  /** `idle` or `busy` as the process last wrote it; null when absent. */
+  status: string | null
+}
+
+/** One Claude Code conversation stored on this machine (`~/.claude/projects`), whoever started it. */
+export type ClaudeConversation = {
+  /** Claude's own session id: the transcript's file name and the id `resume` takes. */
+  nativeId: string
+  title: string
+  /** Working directory the transcript records; null when it records none. */
+  cwd: string | null
+  /** The repository the directory belongs to (worktrees and sub-folders fold in); null without `cwd`. */
+  project: { root: string; name: string } | null
+  createdAt: number | null
+  updatedAt: number
+  /** Claude Code desktop's own record of it; null when that store cannot be read (not macOS, moved, changed). */
+  desktop: { listed: boolean; archived: boolean } | null
+  /** Live processes holding it right now; empty when none. */
+  holders: ClaudeHolder[]
+  /** The Trident session bound to it (its `externalId`), if one exists and is not closed. */
+  sessionId: string | null
+}
+
+/** A Claude conversation's history, normalised into Trident events (see contract §11). */
+export type ClaudeConversationHistory = {
+  conversation: ClaudeConversation
+  /** `message` / `tool.call` / `tool.update` events; `sessionId` is the native id, `seq` counts from 1, `ts` is the message time or 0. */
+  events: StoredEvent[]
+  /** The transcript was compacted: everything before the last compaction is only in Claude Code itself. */
+  compacted: boolean
+  /** Messages left out at the start because of the size limit (after compaction). */
+  omitted: number
+}
+
+/** What `POST /api/sessions/:id/share` and `POST /api/claude/conversations/:id/open` report. */
+export type ClaudeDesktopOpen = {
+  /** `claude://resume?session=<nativeId>`. */
+  url: string
+  /** Whether the hub asked macOS to open it; false when it cannot (not macOS). */
+  opened: boolean
 }
 
 /** Token totals rolled up from `usage` events. Absent numbers are 0, never null. */

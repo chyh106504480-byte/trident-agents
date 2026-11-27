@@ -2,8 +2,12 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { test } from 'node:test'
 
-test('Claude desktop hook Python suite', () => {
-  const result = spawnSync('python3', ['-I', 'scripts/desktop-claude-hook.test.py'], {
+import { findClaudePython } from './desktop-chat.mjs'
+
+test('Claude desktop hook Python suite', t => {
+  const python = findClaudePython()
+  if (!python) return t.skip('Python 3.9+ unavailable. Set TRIDENT_PYTHON to its absolute path.')
+  const result = spawnSync(python, ['-I', '-B', 'scripts/desktop-claude-hook.test.py'], {
     cwd: new URL('../', import.meta.url),
     env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
     encoding: 'utf8',

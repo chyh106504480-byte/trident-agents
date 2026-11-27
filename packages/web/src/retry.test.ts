@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { ContentBlock, StoredEvent } from '@trident/protocol'
-import { lastUserMessageText } from './retry.ts'
+import { lastUserMessageText, lastUserPrompt } from './retry.ts'
 
 const message = (
   role: 'user' | 'assistant' | 'thought',
@@ -74,4 +74,113 @@ test('a whitespace-only last user message does not fall back to an earlier one',
   ]
 
   assert.equal(lastUserMessageText(events), null)
+})
+
+test('lastUserPrompt preserves both text and attached images in order', () => {
+  const events = [
+    message(
+      'user',
+      [
+        { type: 'text', text: '对比这两张图' },
+        { type: 'image', mimeType: 'image/png', data: 'AAAA' },
+        { type: 'image', mimeType: 'image/webp', data: 'BBBB' },
+      ],
+      1,
+    ),
+  ]
+
+  assert.deepEqual(lastUserPrompt(events), {
+    ok: true,
+    text: '对比这两张图',
+    images: [
+      { mimeType: 'image/png', data: 'AAAA' },
+      { mimeType: 'image/webp', data: 'BBBB' },
+    ],
+  })
+})
+
+test('lastUserPrompt allows retrying an image-only user message', () => {
+  const events = [
+    message('user', [{ type: 'image', mimeType: 'image/gif', data: 'R0lGODlh' }], 1),
+  ]
+
+  assert.deepEqual(lastUserPrompt(events), {
+    ok: true,
+    text: '',
+    images: [{ mimeType: 'image/gif', data: 'R0lGODlh' }],
+  })
+})
+
+test('lastUserPrompt explicitly refuses unsendable images instead of dropping them or falling back', () => {
+  const badBase64 = [
+    message('user', [{ type: 'text', text: '更早的正常消息' }], 1),
+    message(
+      'user',
+      [
+        { type: 'text', text: '带坏图的消息' },
+        { type: 'image', mimeType: 'image/png', data: 'data:image/png;base64,AAAA' },
+      ],
+      2,
+    ),
+  ]
+  const badResult = lastUserPrompt(badBase64)
+  assert.ok(badResult !== null && !badResult.ok)
+  assert.match(badResult.reason, /图片/)
+
+  const unsupportedMime = [
+    message('user', [{ type: 'image', mimeType: 'image/svg+xml', data: 'AAAA' }], 1),
+  ]
+  const mimeResult = lastUserPrompt(unsupportedMime)
+  assert.ok(mimeResult !== null && !mimeResult.ok)
+
+  const tooMany = [
+    message(
+      'user',
+      Array.from({ length: 7 }, () => ({ type: 'image' as const, mimeType: 'image/png', data: 'AAAA' })),
+      1,
+    ),
+  ]
+  const countResult = lastUserPrompt(tooMany)
+  assert.ok(countResult !== null && !countResult.ok)
+  assert.match(countResult.reason, /6/)
+})
+
+test('lastUserPrompt validates the last user message once while streamed events keep arriving', () => {
+  let dataReads = 0
+  const image = {
+    type: 'image' as const,
+    mimeType: 'image/png',
+    get data(): string {
+      dataReads += 1
+      return 'AAAA'
+    },
+  }
+  const question = message('user', [{ type: 'text', text: '看图' }, image], 1)
+  const first = lastUserPrompt([question])
+  assert.ok(first !== null && first.ok)
+  const readsAfterFirst = dataReads
+  assert.ok(readsAfterFirst > 0)
+
+  let events: StoredEvent[] = [question]
+  for (let seq = 2; seq < 40; seq += 1) {
+    events = [...events, message('assistant', [{ type: 'text', text: `chunk ${seq}` }], seq)]
+    assert.equal(lastUserPrompt(events), first)
+  }
+  assert.equal(dataReads, readsAfterFirst)
+
+  const next = message('user', [{ type: 'text', text: '再问一句' }], 50)
+  const second = lastUserPrompt([...events, next])
+  assert.deepEqual(second, { ok: true, text: '再问一句', images: [] })
+  assert.equal(dataReads, readsAfterFirst)
+})
+
+test('lastUserPrompt refuses an image over the 5,000,000-byte limit and accepts exactly 5,000,000 bytes', () => {
+  // 5,000,000 bytes encode to 6,666,668 base64 chars with one padding char; one more byte needs none.
+  const exact = `${'A'.repeat(6_666_667)}=`
+  const over = 'A'.repeat(6_666_668)
+  const ok = lastUserPrompt([message('user', [{ type: 'image', mimeType: 'image/png', data: exact }], 1)])
+  assert.ok(ok !== null && ok.ok)
+  const refused = lastUserPrompt([message('user', [{ type: 'image', mimeType: 'image/png', data: over }], 2)])
+  assert.ok(refused !== null && !refused.ok)
+  assert.match(refused.reason, /图片/)
 })

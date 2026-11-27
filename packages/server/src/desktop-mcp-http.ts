@@ -18,10 +18,22 @@ const tools = [
 ]
 const versions = new Set(['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'])
 const object = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v)
-const respond = (res: DesktopReply, status: number, value?: unknown, headers: Record<string, string> = {}): void => {
+/** Commits a read receipt only after the HTTP response finishes, releasing listeners on disconnect. */
+export function endDesktopReply(res: DesktopReply, body: string, onFinish?: () => void): void {
+  if (!onFinish || !res.once || !res.off || res.destroyed) { res.end(body); return }
+  const cancel = () => {
+    res.off!('finish', finish)
+    res.off!('close', cancel)
+  }
+  const finish = () => { try { onFinish() } finally { cancel() } }
+  res.once('close', cancel)
+  res.once('finish', finish)
+  try { res.end(body) } catch (error) { cancel(); throw error }
+}
+const respond = (res: DesktopReply, status: number, value?: unknown, headers: Record<string, string> = {}, onFinish?: () => void): void => {
   const body = value === undefined ? '' : JSON.stringify(value)
   res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body), 'Cache-Control': 'no-store', ...headers })
-  res.end(body)
+  endDesktopReply(res, body, onFinish)
 }
 const validArgs = (tool: typeof tools[number], value: unknown): value is Record<string, unknown> => {
   if (!object(value)) return false
@@ -54,8 +66,8 @@ export async function handleDesktopMcp(opts: {
     respond(res, 403, { error: 'origin not allowed' }); return
   }
   const token = /^Bearer\s+(\S+)$/u.exec(req.headers.authorization ?? '')?.[1]
-  let endpointId: string
-  try { endpointId = messenger.store.authenticate(token ?? '').id }
+  let endpoint: ReturnType<typeof messenger.store.authenticate>
+  try { endpoint = messenger.store.authenticate(token ?? '') }
   catch { respond(res, 403, { error: 'An enrolled endpoint capability is required' }); return }
   if (req.method !== 'POST') { respond(res, 405, undefined, { Allow: 'POST' }); return }
   if (!req.headers['content-type']?.toLowerCase().startsWith('application/json')) { respond(res, 415, { error: 'Expected application/json' }); return }
@@ -80,7 +92,7 @@ export async function handleDesktopMcp(opts: {
   // Notifications never dispatch a tool, including a forged notification/tools/call.
   if (id === undefined) { respond(res, 202); return }
   if (typeof id !== 'string' && typeof id !== 'number') { error(-32600, 'Invalid request id', 400); return }
-  const result = (value: unknown): void => respond(res, 200, { jsonrpc: '2.0', id, result: value })
+  const result = (value: unknown, onFinish?: () => void): void => respond(res, 200, { jsonrpc: '2.0', id, result: value }, {}, onFinish)
   if (request.method === 'initialize') {
     if (!object(request.params) || typeof request.params.protocolVersion !== 'string') { error(-32602, 'Expected protocolVersion'); return }
     result({ protocolVersion: versions.has(request.params.protocolVersion) ? request.params.protocolVersion : '2025-03-26',
@@ -99,13 +111,15 @@ export async function handleDesktopMcp(opts: {
     if (tool.name === 'trident_chat_inbox') {
       const inboxResult = (messages: unknown[], more: boolean) => {
         const content = [{ type: 'text', text: JSON.stringify(messages) }]
-        if (more) content.push({ type: 'text', text: '还有更多消息。处理并 ACK 本批后，请再次读取收件箱。' })
+        if (more) content.push({ type: 'text', text: endpoint.surface === 'claude'
+          ? '还有更多消息。请在本轮再次读取收件箱，获取下一页。'
+          : '还有更多消息。处理并 ACK 本批后，请再次读取收件箱。' })
         return { content }
       }
       // The array is a JSON string inside JSON-RPC, so escapes count twice on the wire.
       const emptyBytes = Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id, result: inboxResult([], true) }))
-      const batch = messenger.store.inboxBatch(endpointId, emptyBytes, record => Buffer.byteLength(JSON.stringify(record)) - 2)
-      result(inboxResult(batch.messages, batch.more))
+      const batch = messenger.readInbox(endpoint.id, emptyBytes, record => Buffer.byteLength(JSON.stringify(record)) - 2)
+      result(inboxResult(batch.messages, batch.more), batch.onFinish)
       return
     }
     const value = await invoke(operation(tool.name, (params.arguments ?? {}) as Record<string, unknown>))

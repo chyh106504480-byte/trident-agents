@@ -4,12 +4,12 @@ import { once } from 'node:events'
 import fs, { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { homedir, tmpdir } from 'node:os'
-import { delimiter, dirname, join } from 'node:path'
+import { basename, delimiter, dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { describe, it } from 'node:test'
 import zlib from 'node:zlib'
 import { TridentError } from '@trident/protocol'
-import type { AdapterEventPayload, AgentDescriptor, CreateSessionOptions, SessionRecord } from '@trident/protocol'
+import type { AdapterEventPayload, AgentDescriptor, ContentBlock, CreateSessionOptions, SessionRecord } from '@trident/protocol'
 import {
   agentEnvironment,
   assertWindowsMcpScope,
@@ -40,6 +40,7 @@ import {
   tempDirs,
   trackCleanup,
   FAKE_AGENT_WAIT_MS,
+  waitForPath,
   freshStore,
   createTestHub,
   taskGate,
@@ -327,6 +328,28 @@ describe('Windows MCP declaration and scope', () => {
   })
 })
 
+const tridentMcp = { name: 'trident', enabled: true }
+const cuaMcp = { name: 'cua_repl', enabled: true, transport: { type: 'stdio', command: '/Plugin Tools/"cua"' } }
+const httpMcp = {
+  name: 'github', enabled: true, transport: { type: 'streamable_http', url: 'https://example.test/mcp?token=fixture-only' },
+}
+const probedMcpServers = [
+  tridentMcp, cuaMcp, httpMcp,
+  { ...cuaMcp, name: 'codex_app', enabled: false },
+  { ...httpMcp, name: 'disabled-http', enabled: false },
+  { name: 'disabled-unknown', enabled: false },
+]
+const disabledOverrides = [
+  'mcp_servers.cua_repl.command="false"',
+  'mcp_servers.cua_repl.enabled=false',
+  'mcp_servers.github.url="http://127.0.0.1:9/trident-disabled"',
+  'mcp_servers.github.enabled=false',
+  'mcp_servers.codex_app.command="false"',
+  'mcp_servers.codex_app.enabled=false',
+  'mcp_servers.disabled-http.url="http://127.0.0.1:9/trident-disabled"',
+  'mcp_servers.disabled-http.enabled=false',
+]
+
 describe('codexExecArgs', () => {
   it('places an explicit effort before exec and omits it by default', () => {
     for (const threadId of [null, 'thread-1']) {
@@ -403,6 +426,7 @@ describe('codexExecArgs', () => {
         model: null,
         text: 'review',
         access: 'read-only',
+        registeredMcpServers: [],
       })
       const exec = args.indexOf('exec')
       assert.equal(args[args.indexOf('--sandbox') + 1], 'read-only')
@@ -412,39 +436,207 @@ describe('codexExecArgs', () => {
     }
   })
 
-  it('disables the Trident MCP server only when it is registered', () => {
-    const registered = codexExecArgs({
-      threadId: null,
-      cwd: '/work',
-      model: null,
-      text: 'work',
-      hubTools: false,
-      tridentRegistered: true,
-    })
-    const missing = codexExecArgs({
+  it('requires an explicit registeredMcpServers list on restricted turns and accepts an empty list', () => {
+    for (const threadId of [null, 'thread-1']) {
+      for (const scope of [
+        { access: 'read-only' as const },
+        { hubTools: false },
+        { leadTaskId: 'tsk_0123456789ab' },
+      ]) {
+        assert.throws(
+          () => codexExecArgs({ threadId, cwd: '/work', model: null, text: 'restricted', ...scope }),
+          (error: unknown) => error instanceof TridentError && error.code === 'not_supported',
+        )
+      }
+      for (const scope of [
+        { access: 'read-only' as const },
+        { hubTools: false },
+        { access: 'read-only' as const, hubTools: false },
+      ]) {
+        const args = codexExecArgs({
+          threadId,
+          cwd: '/work',
+          model: null,
+          text: 'empty-list',
+          registeredMcpServers: [],
+          ...scope,
+        })
+        assert.equal(args.some((arg) => arg.includes('mcp_servers.')), false)
+      }
+      assert.throws(
+        () => codexExecArgs({
+          threadId,
+          cwd: '/work',
+          model: null,
+          text: 'lead-empty',
+          leadTaskId: 'tsk_0123456789ab',
+          registeredMcpServers: [],
+        }),
+        { code: 'not_supported' },
+      )
+    }
+  })
+
+  it('rejects legacy name lists and malformed registrations at the exported boundary', () => {
+    for (const registeredMcpServers of [
+      ['trident', 'windows'], [null], [{ name: 1, enabled: true }], [tridentMcp, { name: 'windows', enabled: 'false' }],
+    ]) {
+      assert.throws(() => codexExecArgs({
+        threadId: null, cwd: '/work', model: null, text: 'work', hubTools: false,
+        // @ts-expect-error JavaScript callers can still supply the pre-transport shape or malformed records.
+        registeredMcpServers,
+      }), (error: unknown) => error instanceof TridentError && error.code === 'not_supported')
+    }
+  })
+
+  it('pins enabled and disabled MCP servers with same-type placeholders on restricted turns', () => {
+    const registeredMcpServers = probedMcpServers
+    const leadTaskId = 'tsk_0123456789ab'
+    const mcpOverrides = (args: string[]): string[] => {
+      const exec = args.indexOf('exec')
+      const found: string[] = []
+      for (let at = 0; at < args.length; at += 1) {
+        if (args[at] === '-c' && args[at + 1]?.startsWith('mcp_servers.')) {
+          assert.ok(at < exec, `MCP override must precede exec: ${args.join(' ')}`)
+          found.push(args[at + 1]!)
+        }
+      }
+      return found
+    }
+
+    for (const threadId of [null, 'thread-1']) {
+      // Read-only without hubTools: false keeps trident, disables every other user server.
+      for (const hubTools of [undefined, true]) {
+        const readOnly = codexExecArgs({
+          threadId,
+          cwd: '/work',
+          model: null,
+          text: 'review',
+          access: 'read-only',
+          hubTools,
+          registeredMcpServers,
+        })
+        assert.deepEqual(mcpOverrides(readOnly), disabledOverrides)
+      }
+
+      // Read-only reviewer (access: 'read-only', hubTools: false) disables trident and every other server.
+      const reviewer = codexExecArgs({
+        threadId,
+        cwd: '/work',
+        model: null,
+        text: 'review',
+        access: 'read-only',
+        hubTools: false,
+        registeredMcpServers,
+      })
+      assert.deepEqual(mcpOverrides(reviewer), [
+        'mcp_servers.trident.enabled=false',
+        ...disabledOverrides,
+      ])
+
+      // hubTools: false worker disables trident and every other server.
+      const isolated = codexExecArgs({
+        threadId,
+        cwd: '/work',
+        model: null,
+        text: 'work',
+        hubTools: false,
+        registeredMcpServers,
+      })
+      assert.deepEqual(mcpOverrides(isolated), [
+        'mcp_servers.trident.enabled=false',
+        ...disabledOverrides,
+      ])
+
+      // Lead turn disables every non-trident server while keeping trident with lead env and approvals.
+      const lead = codexExecArgs({
+        threadId,
+        cwd: '/work',
+        model: null,
+        text: 'lead',
+        leadTaskId,
+        registeredMcpServers,
+      })
+      assert.deepEqual(mcpOverrides(lead), [
+        ...disabledOverrides,
+        `mcp_servers.trident.env.TRIDENT_LEAD_TASK="${leadTaskId}"`,
+        'mcp_servers.trident.tools.trident_org.approval_mode="approve"',
+        'mcp_servers.trident.tools.trident_task_assign.approval_mode="approve"',
+        'mcp_servers.trident.tools.trident_task_list.approval_mode="approve"',
+        'mcp_servers.trident.tools.trident_task_status.approval_mode="approve"',
+        'mcp_servers.trident.tools.trident_task_report.approval_mode="approve"',
+        'mcp_servers.trident.tools.trident_task_diff.approval_mode="approve"',
+        'mcp_servers.trident.tools.trident_task_decide.approval_mode="approve"',
+      ])
+
+      // Ordinary turn adds no mcp_servers.* flags at all.
+      for (const ordinaryScope of [{}, { access: 'workspace-write' as const, hubTools: true }]) {
+        const ordinary = codexExecArgs({
+          threadId,
+          cwd: '/work',
+          model: null,
+          text: 'ordinary',
+          registeredMcpServers,
+          ...ordinaryScope,
+        })
+        assert.equal(ordinary.some((arg) => arg.includes('mcp_servers.')), false)
+      }
+    }
+  })
+
+  it('omits mcp_servers.trident.enabled=false when trident is not in the registered list', () => {
+    const withoutTrident = codexExecArgs({
       threadId: 'thread-1',
       cwd: '/work',
       model: null,
       text: 'continue',
       hubTools: false,
-      tridentRegistered: false,
+      registeredMcpServers: [cuaMcp, httpMcp],
     })
-    const configAt = registered.indexOf('mcp_servers.trident.enabled=false')
-    assert.ok(configAt > 0 && registered[configAt - 1] === '-c')
-    assert.ok(configAt < registered.indexOf('exec'))
-    assert.ok(!missing.includes('mcp_servers.trident.enabled=false'))
-    assert.ok(!missing.includes('-C'), `resume must not carry -C: ${missing.join(' ')}`)
+    assert.ok(!withoutTrident.includes('mcp_servers.trident.enabled=false'))
+    assert.ok(withoutTrident.includes('mcp_servers.cua_repl.enabled=false'))
+    assert.ok(withoutTrident.includes('mcp_servers.github.enabled=false'))
+    assert.ok(!withoutTrident.includes('-C'), `resume must not carry -C: ${withoutTrident.join(' ')}`)
   })
 
-  it('disables Windows remote effects in restricted scopes on new and resumed turns', () => {
-    for (const threadId of [null, 'thread-1']) {
-      for (const scope of [{ access: 'read-only' as const }, { hubTools: false }, { leadTaskId: 'tsk_0123456789ab', tridentRegistered: true }]) {
-        const args = codexExecArgs({ threadId, cwd: '/work', model: null, text: 'restricted', windowsRegistered: true, ...scope })
-        const at = args.indexOf('mcp_servers.windows.enabled=false')
-        assert.ok(at > 0 && args[at - 1] === '-c' && at < args.indexOf('exec'))
+  it('refuses unknown or incomplete transports when enabled and skips them when already disabled', () => {
+    const turn = { threadId: null, cwd: '/work', model: null, text: 'work', hubTools: false }
+    for (const transport of [
+      { type: 'sse', url: 'https://example.test/mcp' },
+      { type: 'stdio' },
+      { type: 'streamable_http', url: ' ' },
+      undefined,
+    ]) {
+      const server = { name: 'plugin', enabled: true, transport }
+      assert.throws(() => codexExecArgs({ ...turn, registeredMcpServers: [server] }),
+        (error: unknown) => error instanceof TridentError && error.code === 'not_supported')
+      const args = codexExecArgs({ ...turn, registeredMcpServers: [{ ...server, enabled: false }] })
+      assert.equal(args.some((arg) => arg.startsWith('mcp_servers.plugin.')), false)
+    }
+  })
+
+  it('rejects non-bare-key MCP server names on restricted turns and prompts the user to rename', () => {
+    const scopes = [
+      { access: 'read-only' as const },
+      { hubTools: false },
+      { leadTaskId: 'tsk_0123456789ab' },
+    ]
+    for (const badName of ['my.server', 'foo bar', 'quote"key', '中文服务', '', 'bad\nkey']) {
+      for (const scope of scopes) {
+        assert.throws(
+          () => codexExecArgs({
+            threadId: null,
+            cwd: '/work',
+            model: null,
+            text: 'restricted',
+            registeredMcpServers: [tridentMcp, { ...cuaMcp, name: badName }],
+            ...scope,
+          }),
+          (error: unknown) => error instanceof TridentError
+            && error.code === 'not_supported'
+            && /改名/.test(error.message),
+        )
       }
-      assert.ok(!codexExecArgs({ threadId, cwd: '/work', model: null, text: 'ordinary', windowsRegistered: true }).some((arg) => arg.includes('mcp_servers.windows')))
-      assert.ok(!codexExecArgs({ threadId, cwd: '/work', model: null, text: 'missing registration', access: 'read-only', windowsRegistered: false }).some((arg) => arg.includes('mcp_servers.windows')))
     }
   })
 
@@ -464,19 +656,20 @@ describe('lead Codex argument policy', () => {
     const leadTaskId = 'tsk_0123456789ab'
     for (const threadId of [null, 'thread-resume']) {
       const turn = { threadId, cwd: '/work', model: null, text: '--prompt' }
-      const args = codexExecArgs({ ...turn, leadTaskId, tridentRegistered: true })
+      const args = codexExecArgs({ ...turn, leadTaskId, registeredMcpServers: [tridentMcp] })
       const exec = args.indexOf('exec')
       const overrides = args.filter((arg) => arg.startsWith('mcp_servers.trident.'))
       assert.equal(overrides.length, 8)
       assert.equal(overrides[0], `mcp_servers.trident.env.TRIDENT_LEAD_TASK="${leadTaskId}"`)
       assert.ok(overrides.every((override) => args.indexOf(override) < exec && args[args.indexOf(override) - 1] === '-c'))
       for (const hubTools of [undefined, true, false]) {
-        const ordinary = codexExecArgs({ ...turn, hubTools, tridentRegistered: true })
+        const ordinary = codexExecArgs({ ...turn, hubTools, registeredMcpServers: [tridentMcp] })
         assert.ok(!ordinary.some((arg) => arg.includes('approval_mode') || arg.includes('TRIDENT_LEAD_TASK')))
       }
-      assert.throws(() => codexExecArgs({ ...turn, leadTaskId, tridentRegistered: false }), { code: 'not_supported' })
-      assert.throws(() => codexExecArgs({ ...turn, leadTaskId, hubTools: false, tridentRegistered: true }), { code: 'bad_request' })
-      assert.throws(() => codexExecArgs({ ...turn, leadTaskId: 'tsk_0123456789ab"\nfoo="bar', tridentRegistered: true }), { code: 'bad_request' })
+      assert.throws(() => codexExecArgs({ ...turn, leadTaskId, registeredMcpServers: [cuaMcp] }), { code: 'not_supported' })
+      assert.throws(() => codexExecArgs({ ...turn, leadTaskId }), { code: 'not_supported' })
+      assert.throws(() => codexExecArgs({ ...turn, leadTaskId, hubTools: false, registeredMcpServers: [tridentMcp] }), { code: 'bad_request' })
+      assert.throws(() => codexExecArgs({ ...turn, leadTaskId: 'tsk_0123456789ab"\nfoo="bar', registeredMcpServers: [tridentMcp] }), { code: 'bad_request' })
     }
   })
 })
@@ -630,8 +823,30 @@ describe('Codex model catalog', () => {
     assert.deepEqual(efforts?.[5]?.models, ['gpt-6.1-sol', 'gpt-6-astra', 'gpt-5.6-terra'])
   })
 
-  it('falls back to exactly seven built-in models for missing, invalid and invisible catalogs', () => {
+  it('labels the newest generation\'s Sol as current even without a Latest description', () => {
+    const { adapter, codexHome } = fixture()
+    const model = (slug: string, name: string, priority: number, description: string) =>
+      ({ slug, display_name: name, visibility: 'list', priority, description, supported_reasoning_levels: allEfforts })
+    writeFileSync(join(codexHome, 'models_cache.json'), JSON.stringify({ models: [
+      model('gpt-6.3-astra', 'GPT-6.3-Astra', 0, 'Preview.'),
+      model('gpt-6.2-sol', 'GPT-6.2-Sol', 1, 'Fast, go-to model for coding and everyday work.'),
+      model('gpt-6.2-astra', 'GPT-6.2-Astra', 2, 'Our most capable model.'),
+      model('gpt-6.1-sol', 'GPT-6.1-Sol', 3, 'Latest workhorse model for coding and everyday work.'),
+      model('gpt-5.6-sol', 'GPT-5.6-Sol', 4, 'Older workhorse model.'),
+    ] }))
+    assert.deepEqual(adapter.advertisedModels?.()?.map((item) => [item.value, item.description]), [
+      ['gpt-6.3-astra', '最强智能，留给最费脑的任务'],
+      ['gpt-6.2-sol', '最新一代主力，适合编码和日常工作'],
+      ['gpt-6.2-astra', '最强智能，留给最费脑的任务'],
+      ['gpt-6.1-sol', '上一代主力'],
+      ['gpt-5.6-sol', '较早一代主力'],
+    ])
+  })
+
+  it('falls back to exactly nine built-in models for missing, invalid and invisible catalogs', () => {
     const expected = [
+      'gpt-6.2-sol',
+      'gpt-6.2-astra',
       'gpt-6.1-sol',
       'gpt-6-astra',
       'gpt-6-sol',
@@ -684,9 +899,9 @@ describe('Codex model catalog', () => {
     await adapter.stop()
   })
 
-  it('uses GPT-6.1-Sol as the default while retaining legacy models', () => {
+  it('uses GPT-6.2-Sol as the default while retaining legacy models', () => {
     const codex = defaultDescriptors('/tmp').find((item) => item.id === 'codex')
-    assert.equal(codex?.defaultModel, 'gpt-6.1-sol')
+    assert.equal(codex?.defaultModel, 'gpt-6.2-sol')
     const { adapter } = fixture()
     assert.ok(adapter.advertisedModels?.()?.some((model) => model.value === 'gpt-5.6-terra'))
   })
@@ -722,7 +937,7 @@ describe('dsh sandbox mode', () => {
 
 describe('working directory guard', () => {
   const home = mkdtempSync(join(tmpdir(), 'trident-home-'))
-  for (const dir of ['project/.trident-data', 'Documents/notes', '.ssh/keys', 'Library/Mobile Documents']) {
+  for (const dir of ['project/.trident-data', 'Documents/notes', '.ssh/keys', '.gemini/antigravity-cli', 'Library/Mobile Documents']) {
     mkdirSync(join(home, dir), { recursive: true })
   }
   writeFileSync(join(home, 'notes.txt'), 'x')
@@ -766,6 +981,9 @@ describe('working directory guard', () => {
   it('refuses credential and system directories, from inside and from above', async () => {
     await refused(join(home, '.ssh'), /\.ssh」/)
     await refused(join(home, '.ssh', 'keys'), /\.ssh」/)
+    // agy's OAuth token lives here; a writable session in it could read or replace the login.
+    await refused(join(home, '.gemini'), /\.gemini」/)
+    await refused(join(home, '.gemini', 'antigravity-cli'), /\.gemini」/)
     await refused(join(home, 'Library', 'Mobile Documents'), /Library」/)
     await refused('/usr/bin', /「\/usr」/)
     await refused('/etc', /etc」/)
@@ -1054,7 +1272,12 @@ describe('what the agent processes are actually started with', () => {
   const FAKE_CODEX = [
     "const fs = require('node:fs')",
     'const argv = process.argv.slice(2)',
-    "fs.appendFileSync(process.env.TRIDENT_FAKE_CODEX_LOG, JSON.stringify({ argv, cwd: process.cwd() }) + '\\n')",
+    "const images = argv.slice(0, argv.indexOf('--')).filter(arg => arg.startsWith('--image=')).map(arg => {",
+    "  const file = arg.slice('--image='.length)",
+    "  return { file, hex: fs.readFileSync(file).toString('hex'), mode: fs.statSync(file).mode & 0o777,",
+    "    dirMode: fs.statSync(require('node:path').dirname(file)).mode & 0o777 }",
+    '})',
+    "fs.appendFileSync(process.env.TRIDENT_FAKE_CODEX_LOG, JSON.stringify({ argv, cwd: process.cwd(), images }) + '\\n')",
     "fs.writeFileSync(process.env.TRIDENT_FAKE_CODEX_LOG + '.exec-home', process.env.CODEX_HOME || '')",
     "const say = (event) => process.stdout.write(JSON.stringify(event) + '\\n')",
     "say({ type: 'thread.started', thread_id: 'thread-fake' })",
@@ -1063,13 +1286,16 @@ describe('what the agent processes are actually started with', () => {
     "say({ type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } })",
   ].join('\n')
 
-  type FakeCodexCall = { argv: string[]; cwd: string }
+  type FakeCodexCall = {
+    argv: string[]
+    cwd: string
+    images?: { file: string; hex: string; mode: number; dirMode: number }[]
+  }
 
   const fakeCodexCalls = (log: string): FakeCodexCall[] => {
     if (!existsSync(log)) return []
     return readFileSync(log, 'utf8').trim().split('\n').filter(Boolean)
       .map((line) => JSON.parse(line) as FakeCodexCall)
-      .filter((call) => !(call.argv[0] === 'mcp' && call.argv[1] === 'list'))
   }
 
   const withinThirtySeconds = <T>(pending: Promise<T>): Promise<T> => new Promise<T>(
@@ -1091,7 +1317,7 @@ describe('what the agent processes are actually started with', () => {
 
   const shellQuote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`
 
-  const fakeCodexFixture = (source = FAKE_CODEX) => {
+  const fakeCodexFixture = (source = FAKE_CODEX, mcpProbeTimeoutMs?: number) => {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), 'trident-fake-codex-')))
     const work = join(dir, 'work')
     mkdirSync(work)
@@ -1109,42 +1335,184 @@ describe('what the agent processes are actually started with', () => {
       '  done',
       '  json="${json}],\\"cwd\\":\\"$(pwd -P)\\"}"',
       '  printf \'%s\\n\' "$json" >> "$TRIDENT_FAKE_CODEX_LOG"',
-      '  if [ "${2:-}" = "get" ]; then printf \'%s\' "${CODEX_HOME:-}" > "$TRIDENT_FAKE_CODEX_LOG.trident-home"; fi',
-      '  if [ "${2:-}" = "list" ]; then',
-      '    printf \'%s\' "${CODEX_HOME:-}" > "$TRIDENT_FAKE_CODEX_LOG.windows-home"',
-      '    case "${TRIDENT_FAKE_CODEX_WINDOWS_MODE:-missing}" in',
-      '      present) printf \'%s\\n\' \'[{"name":"windows","enabled":true}]\' ;;',
-      '      invalid) printf \'%s\\n\' \'not-json\' ;;',
-      '      error) exit 2 ;;',
-      '      *) printf \'%s\\n\' \'[]\' ;;',
-      '    esac',
-      '    exit 0',
-      '  fi',
-      '  if [ "${TRIDENT_FAKE_CODEX_MCP_MODE:-0}" = "hang" ]; then',
-      '    exec sleep 600',
-      '  fi',
-      '  exit "${TRIDENT_FAKE_CODEX_MCP_MODE:-0}"',
+      '  printf \'%s\' "${CODEX_HOME:-}" > "$TRIDENT_FAKE_CODEX_LOG.mcp-home"',
+      '  case "${TRIDENT_FAKE_CODEX_MCP_MODE:-default}" in',
+      '    hang) exec sleep 600 ;;',
+      '    empty-list) printf \'%s\\n\' \'[]\' ;;',
+      `    all) printf '%s\\n' ${shellQuote(JSON.stringify(probedMcpServers))} ;;`,
+      `    unknown-transport) printf '%s\\n' ${shellQuote(JSON.stringify([tridentMcp, {
+        name: 'plugin', enabled: true, transport: { type: 'sse', url: 'https://example.test/mcp' },
+      }]))} ;;`,
+      '    bad-key) printf \'%s\\n\' \'[{"name":"trident","enabled":true},{"name":"bad.name","enabled":true}]\' ;;',
+      '    empty-key) printf \'%s\\n\' \'[{"name":"trident","enabled":true},{"name":"","enabled":true}]\' ;;',
+      '    invalid) printf \'%s\\n\' \'not-json\' ;;',
+      '    bad-shape) printf \'%s\\n\' \'[{"name":"trident"}]\' ;;',
+      '    error) exit 2 ;;',
+      '    *) printf \'%s\\n\' \'[{"name":"trident","enabled":true}]\' ;;',
+      '  esac',
+      '  exit 0',
       'fi',
       `exec ${shellQuote(process.execPath)} ${shellQuote(script)} "$@"`,
     ].join('\n'))
     const log = join(dir, 'calls.jsonl')
     const codex = defaultDescriptors('/tmp').find((item) => item.id === 'codex')
     assert.ok(codex)
-    const descriptor = { ...codex, command: '/bin/sh', args: [launcher] }
+    const descriptor = { ...codex, command: '/bin/sh', args: [launcher], env: { ...codex.env, TRIDENT_FAKE_CODEX_LOG: log } }
+    const imageTempDir = join(dir, 'image files')
     const warnings: string[] = []
     return {
       adapter: createCodexAdapter({
         descriptor,
         logger: createLogger('test', (line) => { if (line.includes('WARN')) warnings.push(line) }),
         codexHome: dir,
+        imageTempDir,
+        ...(mcpProbeTimeoutMs === undefined ? {} : { mcpProbeTimeoutMs }),
       }),
       descriptor,
       dir,
       warnings,
+      imageTempDir,
       log,
       work,
     }
   }
+
+  describe('Codex prompt images', () => {
+    const png = { type: 'image', mimeType: 'image/png', data: 'AP8=' } as const
+    const jpeg = { type: 'image', mimeType: 'image/jpeg', data: '/9g=' } as const
+    const setup = async (source = FAKE_CODEX) => {
+      const f = fakeCodexFixture(source)
+      trackCleanup(() => withinThirtySeconds(f.adapter.stop()))
+      assert.equal(f.descriptor.acceptsImages, true)
+      mkdirSync(f.imageTempDir)
+      const { externalId } = await f.adapter.createSession({ cwd: f.work })
+      const turn = (content: ContentBlock[], signal?: AbortSignal) =>
+        withinThirtySeconds(f.adapter.prompt(externalId, content, signal))
+      return { ...f, externalId, turn }
+    }
+
+    const waitForRemoval = async (dir: string): Promise<void> => {
+      const deadline = Date.now() + FAKE_AGENT_WAIT_MS
+      while (existsSync(dir)) {
+        assert.ok(Date.now() < deadline, `directory still present: ${dir}`)
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+    }
+
+    it('passes ordered private files on new and resumed turns', async () => {
+      const f = await setup()
+      for (const resume of [false, true]) {
+        const blocks: ContentBlock[] = resume
+          ? [{ ...png, mimeType: 'image/webp' }, { ...jpeg, mimeType: 'image/gif' }]
+          : [{ type: 'text', text: '-caption' }, png, jpeg]
+        assert.deepEqual(await f.turn(blocks), { stopReason: 'end_turn' })
+        const { argv, images } = fakeCodexCalls(f.log).at(-1)!
+        assert.ok(images?.length)
+        const dir = dirname(images[0].file)
+        assert.equal(dirname(dir), f.imageTempDir)
+        assert.match(basename(dir), /^trident-codex-images-/)
+        assert.deepEqual(images, (resume ? [['1.webp', '00ff'], ['2.gif', 'ffd8']] : [['1.png', '00ff'], ['2.jpg', 'ffd8']])
+          .map(([name, hex]) => ({ file: join(dir, name), hex, mode: 0o600, dirMode: 0o700 })))
+        const exec = argv.indexOf('exec')
+        assert.deepEqual(argv.slice(exec), [
+          'exec', ...(resume ? ['resume', 'thread-fake'] : []), '--json', '--skip-git-repo-check',
+          ...(resume ? [] : ['-C', f.work]), '-m', f.descriptor.defaultModel,
+          ...images.map(({ file }) => `--image=${file}`), '--', resume ? '请查看附图。' : '-caption',
+        ])
+        assert.deepEqual(readdirSync(f.imageTempDir), [])
+      }
+    })
+
+    it('leaves the image base untouched on text-only turns', async () => {
+      const f = await setup(`
+        const path = require('node:path')
+        const base = path.join(path.dirname(process.env.TRIDENT_FAKE_CODEX_LOG), 'image files')
+        require('node:assert/strict').deepEqual(require('node:fs').readdirSync(base), [])
+      ` + FAKE_CODEX)
+      assert.deepEqual(await f.turn([{ type: 'text', text: '原文' }]), { stopReason: 'end_turn' })
+      const [{ argv }] = fakeCodexCalls(f.log)
+      assert.ok(argv.every((arg) => !arg.startsWith('--image')))
+      assert.deepEqual(argv.slice(argv.indexOf('--')), ['--', '原文'])
+      assert.deepEqual(readdirSync(f.imageTempDir), [])
+    })
+
+    it('removes images on nonzero exit and spawn failure', async () => {
+      const f = await setup(FAKE_CODEX.split('const say')[0] + 'process.exit(2)')
+      assert.deepEqual(await f.turn([png]), { stopReason: 'error' })
+      assert.equal(fakeCodexCalls(f.log)[0].images?.length, 1)
+      assert.deepEqual(readdirSync(f.imageTempDir), [])
+      rmSync(f.work, { recursive: true })
+      assert.deepEqual(await f.turn([png]), { stopReason: 'error' })
+      assert.equal(fakeCodexCalls(f.log).length, 1)
+      assert.deepEqual(readdirSync(f.imageTempDir), [])
+    })
+
+    for (const action of ['abort', 'stop'] as const) {
+      it(`removes images when a running turn receives ${action}`, async () => {
+        const f = await setup(FAKE_CODEX.split('const say')[0] + 'setInterval(() => {}, 1000)')
+        const controller = new AbortController()
+        const pending = f.turn([png], controller.signal)
+        await waitForPath(f.log)
+        const [{ images }] = fakeCodexCalls(f.log)
+        assert.ok(images?.length)
+        const dir = dirname(images[0].file)
+        assert.ok(existsSync(dir))
+        if (action === 'stop') {
+          await withinThirtySeconds(f.adapter.stop())
+          assert.equal(existsSync(dir), false)
+        } else {
+          controller.abort()
+        }
+        assert.deepEqual(await pending, { stopReason: 'cancelled' })
+        await waitForRemoval(dir)
+      })
+    }
+
+    it('rejects a failed image write before spawning Codex', async () => {
+      const f = await setup()
+      rmSync(f.imageTempDir, { recursive: true })
+      writeFileSync(f.imageTempDir, 'ordinary file')
+      await assert.rejects(f.turn([png]), (error: unknown) =>
+        error instanceof TridentError && error.code === 'adapter_failed' && /临时图片/.test(error.message))
+      assert.deepEqual(fakeCodexCalls(f.log), [])
+    })
+
+    it('cleans a replaced session during image preparation', async () => {
+      const f = await setup()
+      const pending = f.turn([png])
+      await f.adapter.resumeSession(f.externalId, f.work)
+      assert.deepEqual(await pending, { stopReason: 'cancelled' })
+      assert.deepEqual(fakeCodexCalls(f.log), [])
+      assert.deepEqual(readdirSync(f.imageTempDir), [])
+    })
+
+    it('drains an image directory allocation during stop', async () => {
+      const f = await setup()
+      const pending = f.turn([png])
+      await withinThirtySeconds(f.adapter.stop())
+      assert.deepEqual(readdirSync(f.imageTempDir), [])
+      assert.deepEqual(await pending, { stopReason: 'cancelled' })
+      assert.deepEqual(fakeCodexCalls(f.log), [])
+    })
+
+    it('sweeps only expired image directories on first use', async () => {
+      const f = await setup()
+      const old = join(f.imageTempDir, 'trident-codex-images-old')
+      const fresh = join(f.imageTempDir, 'trident-codex-images-fresh')
+      const other = join(f.imageTempDir, 'other')
+      const yesterday = new Date(Date.now() - 25 * 60 * 60 * 1000)
+      for (const dir of [old, fresh, other]) mkdirSync(dir)
+      for (const dir of [old, other]) utimesSync(dir, yesterday, yesterday)
+      assert.deepEqual(await f.turn([png]), { stopReason: 'end_turn' })
+      await waitForRemoval(old)
+      assert.deepEqual(readdirSync(f.imageTempDir).sort(), [basename(other), basename(fresh)].sort())
+      const later = join(f.imageTempDir, 'trident-codex-images-later')
+      mkdirSync(later)
+      utimesSync(later, yesterday, yesterday)
+      assert.deepEqual(await f.turn([png]), { stopReason: 'end_turn' })
+      assert.ok(existsSync(later))
+    })
+  })
 
   const usageFixture = () => {
     const fixture = fakeCodexFixture(FAKE_CODEX.replace(
@@ -1351,15 +1719,17 @@ describe('what the agent processes are actually started with', () => {
       '  if (tool) approvals.push(tool[1])',
       '}',
       "fs.appendFileSync(log, JSON.stringify({ argv, cwd: process.cwd(), env, approvals, marker: process.env.LEAD_TEST_MARKER, scrubbed: process.env.LEAD_TEST_REMOVE, hasKey: Boolean(process.env.LEAD_TEST_KEY) }) + '\\n')",
-      "if (argv[0] === 'mcp' && argv[1] === 'list') { say([]); process.exit(0) }",
       "if (argv[0] === 'mcp') {",
       "  if (mode === 'timeout') { setInterval(() => {}, 1000); return }",
-      "  if (mode === 'missing') process.exit(1)",
-      "  if (mode === 'error') { say({ name: 'trident', enabled: true }); process.exit(2) }",
+      "  if (mode === 'missing') { say([]); process.exit(0) }",
+      "  if (mode === 'error') { say([{ name: 'trident', enabled: true }]); process.exit(2) }",
       "  if (mode === 'ambiguous') { process.stdout.write('enabled: true\\n'); process.exit(0) }",
       "  if (mode === 'empty') process.exit(0)",
-      "  if (mode === 'disabled-reason') { say({ name: 'trident', enabled: true, disabled_reason: 'policy' }); process.exit(0) }",
-      "  say({ name: mode === 'wrong-name' ? 'other' : 'trident', ...(mode === 'unknown-enabled' ? {} : { enabled: mode !== 'disabled' }) })",
+      "  if (mode === 'disabled-reason') { say([{ name: 'trident', enabled: true, disabled_reason: 'policy' }]); process.exit(0) }",
+      "  if (mode === 'unknown-enabled') { say([{ name: 'trident' }]); process.exit(0) }",
+      "  if (mode === 'wrong-name') { say([{ name: 'other', enabled: true }]); process.exit(0) }",
+      "  if (mode === 'disabled') { say([{ name: 'trident', enabled: false }]); process.exit(0) }",
+      `  say(${JSON.stringify(probedMcpServers)})`,
       '  process.exit(0)',
       '}',
       "if (!argv.includes('exec')) process.exit(0)",
@@ -1375,7 +1745,7 @@ describe('what the agent processes are actually started with', () => {
     const adapter = createCodexAdapter({ descriptor, codexHome: dir, mcpProbeTimeoutMs: 5_000, logger: createLogger('test', () => {}) })
     const calls = () => existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line) as {
       argv: string[]; cwd: string; env: Record<string, string>; approvals: string[]; marker?: string; scrubbed?: string; hasKey: boolean
-    }).filter((call) => !(call.argv[0] === 'mcp' && call.argv[1] === 'list')) : []
+    }) : []
     return { adapter, descriptor, work, log, calls, mode: (mode: string) => writeFileSync(modeFile, JSON.stringify(mode)) }
   }
 
@@ -1402,7 +1772,7 @@ describe('what the agent processes are actually started with', () => {
       const calls = fake.calls()
       assert.equal(calls.length, 6)
       for (let index = 0; index < calls.length; index += 2) {
-        assert.deepEqual(calls[index]!.argv, ['mcp', 'get', 'trident', '--json'])
+        assert.deepEqual(calls[index]!.argv, ['mcp', 'list', '--json'])
         const call = calls[index + 1]!
         assert.equal(call.cwd, fake.work)
         assert.deepEqual(call.env, { TRIDENT_CALLER: 'codex', TRIDENT_URL: 'http://127.0.0.1:4317', TRIDENT_LEAD_TASK: leadTaskId })
@@ -1413,6 +1783,9 @@ describe('what the agent processes are actually started with', () => {
         assert.equal(call.hasKey, true)
         const exec = call.argv.indexOf('exec')
         assert.ok(call.argv.filter((arg) => arg.includes('mcp_servers.')).every((arg) => call.argv.indexOf(arg) < exec))
+        assert.ok(call.argv.includes('mcp_servers.cua_repl.enabled=false'))
+        assert.ok(call.argv.includes('mcp_servers.github.enabled=false'))
+        assert.ok(!call.argv.includes('mcp_servers.trident.enabled=false'))
         assert.deepEqual(call.argv.slice(0, CODEX_SANDBOX_ARGS.length), [...CODEX_SANDBOX_ARGS])
         assert.ok(call.argv.includes('model_reasoning_effort="high"'))
       }
@@ -1549,7 +1922,7 @@ describe('what the agent processes are actually started with', () => {
       if (event.event.kind === 'session.updated') updates.push(event)
     })
     process.env.TRIDENT_FAKE_CODEX_LOG = log
-    process.env.TRIDENT_FAKE_CODEX_MCP_MODE = '0'
+    process.env.TRIDENT_FAKE_CODEX_MCP_MODE = 'all'
     try {
       await adapter.resumeSession('codex-local', work, {
         access: 'read-only',
@@ -1575,15 +1948,17 @@ describe('what the agent processes are actually started with', () => {
 
     const calls = fakeCodexCalls(log)
     assert.equal(calls.length, 2)
-    assert.deepEqual(calls[0], { argv: ['mcp', 'get', 'trident'], cwd: work })
+    assert.deepEqual(calls[0], { argv: ['mcp', 'list', '--json'], cwd: work })
     const turn = calls[1]!
     const exec = turn.argv.indexOf('exec')
     const sandbox = turn.argv.indexOf('--sandbox')
-    const disable = turn.argv.indexOf('mcp_servers.trident.enabled=false')
     assert.equal(turn.cwd, work)
     assert.equal(turn.argv[sandbox + 1], 'read-only')
     assert.ok(sandbox < exec)
-    assert.ok(disable > 0 && turn.argv[disable - 1] === '-c' && disable < exec)
+    for (const server of ['trident', 'cua_repl', 'github', 'codex_app', 'disabled-http']) {
+      const disable = turn.argv.indexOf(`mcp_servers.${server}.enabled=false`)
+      assert.ok(disable > 0 && turn.argv[disable - 1] === '-c' && disable < exec, server)
+    }
     assert.deepEqual(turn.argv.slice(exec, exec + 3), ['exec', 'resume', 'thread-real'])
     assert.ok(!turn.argv.includes('codex-local'))
     assert.ok(!turn.argv.includes('-C'))
@@ -1596,6 +1971,7 @@ describe('what the agent processes are actually started with', () => {
   it('starts a new Codex thread without probing when hub tools are enabled', async () => {
     const { adapter, log, work } = fakeCodexFixture()
     process.env.TRIDENT_FAKE_CODEX_LOG = log
+    process.env.TRIDENT_FAKE_CODEX_MCP_MODE = 'error'
     try {
       await adapter.resumeSession('codex-local', work, {
         access: 'workspace-write',
@@ -1625,43 +2001,18 @@ describe('what the agent processes are actually started with', () => {
     assert.ok(cwdAt > exec && calls[0]!.argv[cwdAt + 1] === work)
   })
 
-  it('disables Trident unless the registration probe exits exactly 1', async () => {
-    const { adapter, log, work } = fakeCodexFixture()
-    const warnings: string[] = []
-    const unsubscribe = adapter.on((event) => {
-      if (event.event.kind === 'log' && event.event.level === 'warn') {
-        warnings.push(event.event.text)
-      }
-    })
+  it('probes mcp list once in the effective Codex home and applies per-scope MCP rules', async () => {
+    const { adapter, log, work, dir } = fakeCodexFixture()
     process.env.TRIDENT_FAKE_CODEX_LOG = log
     try {
-      await adapter.resumeSession('missing', work, {
-        access: 'workspace-write',
-        hubTools: false,
-        leadTaskId: null, resumeId: null,
-      })
-      process.env.TRIDENT_FAKE_CODEX_MCP_MODE = '1'
-      assert.equal(
-        (await withinThirtySeconds(
-          adapter.prompt('missing', [{ type: 'text', text: 'missing' }]),
-        )).stopReason,
-        'end_turn',
-      )
+      process.env.TRIDENT_FAKE_CODEX_MCP_MODE = 'empty-list'
+      const empty = await adapter.createSession({ cwd: work, hubTools: false })
+      assert.equal((await withinThirtySeconds(adapter.prompt(empty.externalId, [{ type: 'text', text: 'no servers' }]))).stopReason, 'end_turn')
 
-      await adapter.resumeSession('uncertain', work, {
-        access: 'workspace-write',
-        hubTools: false,
-        leadTaskId: null, resumeId: null,
-      })
-      process.env.TRIDENT_FAKE_CODEX_MCP_MODE = '2'
-      assert.equal(
-        (await withinThirtySeconds(
-          adapter.prompt('uncertain', [{ type: 'text', text: 'uncertain' }]),
-        )).stopReason,
-        'end_turn',
-      )
+      process.env.TRIDENT_FAKE_CODEX_MCP_MODE = 'all'
+      const readOnly = await adapter.createSession({ cwd: work, access: 'read-only', hubTools: true })
+      assert.equal((await withinThirtySeconds(adapter.prompt(readOnly.externalId, [{ type: 'text', text: 'read-only keep trident' }]))).stopReason, 'end_turn')
     } finally {
-      unsubscribe()
       try {
         await adapter.stop()
       } finally {
@@ -1672,39 +2023,46 @@ describe('what the agent processes are actually started with', () => {
 
     const calls = fakeCodexCalls(log)
     assert.equal(calls.length, 4)
-    assert.deepEqual(calls[0]!.argv, ['mcp', 'get', 'trident'])
-    assert.ok(!calls[1]!.argv.includes('mcp_servers.trident.enabled=false'))
-    assert.deepEqual(calls[2]!.argv, ['mcp', 'get', 'trident'])
-    assert.ok(calls[3]!.argv.includes('mcp_servers.trident.enabled=false'))
-    assert.ok(warnings.some((text) => text.includes('按已注册处理')))
+    assert.deepEqual(calls[0], { argv: ['mcp', 'list', '--json'], cwd: work })
+    assert.equal(calls[1]!.argv.some((arg) => arg.includes('mcp_servers.')), false)
+    assert.deepEqual(calls[2], { argv: ['mcp', 'list', '--json'], cwd: work })
+    assert.equal(calls[3]!.argv.includes('mcp_servers.trident.enabled=false'), false)
+    const argv = calls[3]!.argv
+    assert.deepEqual(argv.filter((arg) => arg.startsWith('mcp_servers.')), disabledOverrides)
+    assert.equal(argv.some((arg) => arg.includes('fixture-only') || arg.includes('/Plugin Tools/')), false)
+    assert.equal(readFileSync(`${log}.mcp-home`, 'utf8'), dir)
+    assert.equal(readFileSync(`${log}.exec-home`, 'utf8'), dir)
   })
 
-  it('probes Windows in the effective Codex home, disables registered servers and fails closed on ambiguous lists', async () => {
-    for (const mode of ['missing', 'present', 'invalid', 'error']) {
-      const { adapter, log, work, dir } = fakeCodexFixture()
-      process.env.TRIDENT_FAKE_CODEX_LOG = log
-      process.env.TRIDENT_FAKE_CODEX_WINDOWS_MODE = mode
-      try {
-        const created = await adapter.createSession({ cwd: work, access: 'read-only', hubTools: false })
-        const run = adapter.prompt(created.externalId, [{ type: 'text', text: 'review' }])
-        if (mode === 'invalid' || mode === 'error') await assert.rejects(run, { code: 'not_supported' })
-        else assert.equal((await run).stopReason, 'end_turn')
-        const raw = readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line) as FakeCodexCall)
-        const windowsProbe = raw.find((call) => call.argv[0] === 'mcp' && call.argv[1] === 'list')
-        assert.deepEqual(windowsProbe?.argv, ['mcp', 'list', '--json'])
-        assert.equal(windowsProbe?.cwd, work)
-        assert.equal(readFileSync(`${log}.windows-home`, 'utf8'), dir)
-        assert.equal(readFileSync(`${log}.trident-home`, 'utf8'), dir)
-        const turns = raw.filter((call) => call.argv.includes('exec'))
-        assert.equal(turns.length, mode === 'invalid' || mode === 'error' ? 0 : 1)
-        if (turns[0]) {
-          assert.equal(turns[0].argv.includes('mcp_servers.windows.enabled=false'), mode === 'present')
-          assert.equal(readFileSync(`${log}.exec-home`, 'utf8'), dir)
+  it('refuses restricted turns on probe failure, malformed entries, unsafe names or unknown transports', async () => {
+    const scopes = [
+      { access: 'read-only' as const },
+      { hubTools: false },
+      { leadTaskId: 'tsk_0123456789ab' },
+    ]
+    for (const mode of ['error', 'invalid', 'bad-shape', 'hang', 'bad-key', 'empty-key', 'unknown-transport'] as const) {
+      for (const scope of scopes) {
+        const { adapter, log, work } = fakeCodexFixture(FAKE_CODEX, mode === 'hang' ? 50 : undefined)
+        process.env.TRIDENT_FAKE_CODEX_LOG = log
+        process.env.TRIDENT_FAKE_CODEX_MCP_MODE = mode
+        try {
+          const created = await adapter.createSession({ cwd: work, ...scope })
+          await assert.rejects(
+            withinThirtySeconds(adapter.prompt(created.externalId, [{ type: 'text', text: 'must not run' }])),
+            (error: unknown) => error instanceof TridentError
+              && error.code === 'not_supported'
+              && ((mode !== 'bad-key' && mode !== 'empty-key') || /改名/.test(error.message)),
+          )
+          const raw = fakeCodexCalls(log)
+          assert.ok(raw.every((call) => !call.argv.includes('exec')), `${mode} ${JSON.stringify(scope)}`)
+          if (mode !== 'hang') {
+            assert.deepEqual(raw, [{ argv: ['mcp', 'list', '--json'], cwd: work }])
+          }
+        } finally {
+          await adapter.stop()
+          delete process.env.TRIDENT_FAKE_CODEX_LOG
+          delete process.env.TRIDENT_FAKE_CODEX_MCP_MODE
         }
-      } finally {
-        await adapter.stop()
-        delete process.env.TRIDENT_FAKE_CODEX_LOG
-        delete process.env.TRIDENT_FAKE_CODEX_WINDOWS_MODE
       }
     }
   })

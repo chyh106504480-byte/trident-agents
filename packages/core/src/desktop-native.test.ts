@@ -24,9 +24,6 @@ test('desktop native Codex connector verifies the pinned chat and passes literal
   const root = mkdtempSync(join(tmpdir(), 'trident-desktop-native-'))
   try {
     const { createNativeDesktopTransport } = await import(moduleName)
-    const legacy = join(root, 'legacy')
-    mkdirSync(join(legacy, 'runtime'), { recursive: true })
-    writeFileSync(join(legacy, 'runtime/codex_wake_client.mjs'), `import fs from 'node:fs'; const c=JSON.parse(fs.readFileSync(process.env.DIALOGUE_PAIR_CONFIG,'utf8')); process.stdout.write(JSON.stringify({ok:true,targetThreadId:c.codex.id,status:{type:'idle'}})+'\\n')`)
     const executable = join(root, 'fake-codex')
     const captured = join(root, 'argv.json')
     writeFileSync(executable, '#!/usr/bin/env node\n'+`require('node:fs').writeFileSync(${JSON.stringify(captured)},JSON.stringify(process.argv.slice(2))); process.stdout.write('Queued message native-request.\\n');`)
@@ -36,7 +33,7 @@ test('desktop native Codex connector verifies the pinned chat and passes literal
     const metadata = new DatabaseSync(join(codexRoot, 'state_5.sqlite'))
     metadata.exec('CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, archived INTEGER)')
     metadata.prepare('INSERT INTO threads VALUES (?,?,0)').run(endpoint.nativeId, root)
-    const transport = createNativeDesktopTransport({ dataDir: join(root, 'state'), repoRoot: root, legacyRoot: legacy, codexRoot, codexCommand: executable, openCommand: fakeOpen(root) })
+    const transport = createNativeDesktopTransport({ dataDir: join(root, 'state'), repoRoot: root, codexRoot, codexCommand: executable, openCommand: fakeOpen(root) })
     assert.equal((await transport.probe(endpoint)).state, 'queue_ready')
     await assert.rejects(transport.probe({ ...endpoint, cwd: join(root, 'wrong') }), /identity changed/u)
     assert.equal((await transport.probe({ ...endpoint, id: 'endpoint-wrong', cwd: join(root, 'wrong') })).state, 'needs_setup')
@@ -69,6 +66,66 @@ test('desktop native Codex connector verifies the pinned chat and passes literal
     assert.equal(config.codex.cwd, root)
     assert.equal((await transport.probe({ ...endpoint, hostId: 'remote-machine' })).state, 'needs_setup')
   } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('Claude SQLite delivery deduplicates mail, cleans up idempotently and rejects unsafe files', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'trident-native-mail-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const { createNativeDesktopTransport, desktopEndpointDirectory, desktopNotification } = await import(moduleName)
+  const options = { dataDir: root, repoRoot: root }
+  const transport = createNativeDesktopTransport(options)
+  const endpoint = { id: 'endpoint-test', surface: 'claude', hostId: 'local', nativeId: 'native', cwd: root }
+  const message = { id: 'mail-1', to: endpoint.id, body: '内容', from: 'sender', roomId: 'room' }
+  const directory = desktopEndpointDirectory(root, endpoint.id)
+  const mailbox = join(directory, '.peer-mailbox')
+  symlinkSync(root, mailbox)
+  await assert.rejects(transport.deliver(endpoint, message))
+  rmSync(mailbox)
+  const receipt = await transport.deliver(endpoint, message)
+  assert.deepEqual(await transport.deliver(endpoint, message), receipt)
+  assert.equal(receipt.state, 'accepted')
+  assert.equal(receipt.receipt.transport, 'claude-async-rewake')
+  await assert.rejects(transport.deliver(endpoint, { ...message, body: 'changed' }), { code: 'conflict' })
+  assert.ok(!existsSync(join(directory, 'mail-1.txt')))
+  const db = new DatabaseSync(join(mailbox, 'messages.sqlite3'))
+  try {
+    const rows = db.prepare('SELECT * FROM messages').all()
+    assert.equal(rows.length, 1)
+    const row = rows[0]!
+    assert.deepEqual([row.from_peer, row.to_peer, row.id, row.request_id, row.body, row.read_at],
+      ['codex', 'claude', receipt.receipt.nativeMessageId, message.id, desktopNotification(endpoint, message, options), null])
+    await transport.acknowledge(endpoint, message)
+    const readAt = db.prepare('SELECT read_at FROM messages').get()!.read_at
+    assert.equal(typeof readAt, 'string')
+    await transport.acknowledge(endpoint, message)
+    assert.equal(db.prepare('SELECT read_at FROM messages').get()!.read_at, readAt)
+  } finally { db.close() }
+})
+
+test('Claude turn end requires a matching Stop strictly after the read time', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'trident-stop-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const { createNativeDesktopTransport, desktopEndpointDirectory } = await import(moduleName)
+  const transport = createNativeDesktopTransport({ dataDir: root, repoRoot: root })
+  const endpoint = { id: 'endpoint', surface: 'claude', nativeId: 'native' }
+  const path = join(desktopEndpointDirectory(root, endpoint.id), 'activity.json')
+  const ended = () => transport.turnEndedSince(endpoint, 1000)
+  assert.equal(await ended(), false)
+  writeFileSync(path, '{broken')
+  assert.equal(await ended(), false)
+  const stop = { nativeId: 'native', event: 'Stop', updatedAt: 1.0005 }
+  for (const change of [{ nativeId: 'other' }, { event: 'SessionEnd' }, { updatedAt: 1 }, { updatedAt: 0.98 }, { updatedAt: '2' }]) {
+    writeFileSync(path, JSON.stringify({ ...stop, ...change }))
+    assert.equal(await ended(), false)
+  }
+  for (const [lastStopAt, expected] of [[1.5, true], [1.0009, false], [0.9, false], [1, false], [null, false]]) {
+    writeFileSync(path, JSON.stringify({ ...stop, event: 'SessionEnd', updatedAt: 3, lastStopAt }))
+    assert.equal(await ended(), expected)
+  }
+  writeFileSync(path, JSON.stringify(stop))
+  assert.equal(await ended(), false)
+  writeFileSync(path, JSON.stringify({ ...stop, updatedAt: 1.002 }))
+  assert.equal(await ended(), true)
 })
 
 test('Claude readiness requires a fresh listener lease and the exact native process generation', async () => {

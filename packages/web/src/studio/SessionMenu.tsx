@@ -2,7 +2,10 @@ import { useEffect, useRef, useState } from 'react'
 import { AnimatePresence, m } from 'motion/react'
 import type { SessionRecord } from '@trident/protocol'
 import { api } from '../api.js'
+import { nativeActions } from '../claude-native-store.js'
 import { actions, useStore } from '../store.js'
+import { openedNote } from './ClaudeConversation.js'
+import { isClaudeShared } from './claude-native.js'
 import {
   hasAssistantAnswer,
   modelChoices,
@@ -23,6 +26,7 @@ export function SessionMenu({ session }: { session: SessionRecord }) {
   const [view, setView] = useState<View>('root')
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [info, setInfo] = useState<string | null>(null)
   const controller = useRef<AbortController | null>(null)
   const rootRef = useRef<HTMLDivElement | null>(null)
   const triggerRef = useRef<HTMLButtonElement | null>(null)
@@ -79,6 +83,36 @@ export function SessionMenu({ session }: { session: SessionRecord }) {
     }
   }
 
+  // Claude sessions can be handed to Claude Code desktop (contract §11); a shared one just opens there.
+  // The hub checks the native id itself; a record that arrived by event may not carry it yet.
+  const claudeSession = session.agentId === 'claude'
+  const shared = isClaudeShared(session)
+  // Whether a transcript exists is the hub's call (a cancelled first turn can have one without an answer).
+  const desktopBlocked = session.status === 'running' ? '这一轮结束后才能交给桌面版' : undefined
+  const toDesktop = async (): Promise<void> => {
+    if (busy) return
+    setBusy('desktop')
+    setError(null)
+    setInfo(null)
+    try {
+      // Sharing an already shared session only opens it again; the hub releases and checks the same way.
+      const result = await nativeActions.share(session.id)
+      actions.adoptSession(result.session)
+      // The tag arrives before the hub lets go of the process; read the holders again now that it has.
+      if (result.session.externalId) void nativeActions.loadHistory(result.session.externalId, true)
+      if (result.opened) {
+        setOpen(false)
+        setView('root')
+      } else {
+        setInfo(openedNote(result))
+      }
+    } catch (cause) {
+      setError(message(cause))
+    } finally {
+      setBusy(null)
+    }
+  }
+
   const exportAs = (format: 'md' | 'json') => {
     controller.current?.abort()
     controller.current = new AbortController()
@@ -98,6 +132,7 @@ export function SessionMenu({ session }: { session: SessionRecord }) {
           setOpen((v) => !v)
           setView('root')
           setError(null)
+          setInfo(null)
         }}
       >
         ⋯
@@ -127,6 +162,17 @@ export function SessionMenu({ session }: { session: SessionRecord }) {
             <button type="button" role="menuitem" disabled={modelBlocked !== undefined} title={modelBlocked} onClick={() => setView('model')}>
               切换模型…
             </button>
+            {claudeSession ? (
+              <button
+                type="button"
+                role="menuitem"
+                disabled={busy !== null || desktopBlocked !== undefined}
+                title={desktopBlocked ?? (shared ? '这条对话已和桌面版共用一份记录' : '交给 Claude 桌面版：Trident 先放开它，再在桌面版里打开；之后两边轮流接着聊')}
+                onClick={() => void toDesktop()}
+              >
+                {busy === 'desktop' ? '正在打开…' : shared ? '在桌面版打开' : '在 Claude 桌面版继续'}
+              </button>
+            ) : null}
           </>
         ) : view === 'relay' ? (
           <>
@@ -165,6 +211,7 @@ export function SessionMenu({ session }: { session: SessionRecord }) {
           </>
         )}
         {error ? <div className="menu-err" role="alert">{error}</div> : null}
+        {info ? <div className="menu-err" role="status">{info}</div> : null}
       </m.div>
       ) : null}
       </AnimatePresence>

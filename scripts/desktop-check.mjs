@@ -3,6 +3,13 @@
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
+import { findClaudePython } from './desktop-chat.mjs'
+
+const python = findClaudePython()
+if (!python) {
+  console.error('Python 3.9+ unavailable. Set TRIDENT_PYTHON to its absolute path.')
+  process.exit(1)
+}
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
 const result = spawnSync(process.execPath, [
   '--import', './packages/web/src/test-setup.mjs', '--test',
@@ -14,5 +21,5 @@ const result = spawnSync(process.execPath, [
   'scripts/desktop-chat.test.mjs',
   'scripts/desktop-mcp-client.test.mjs',
 ], { cwd: root, stdio: 'inherit' })
-const hook = spawnSync('python3', ['scripts/desktop-claude-hook.test.py'], { cwd: root, stdio: 'inherit', env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } })
-process.exitCode = result.status || hook.status || 0
+const hook = spawnSync(python, ['-I', '-B', 'scripts/desktop-claude-hook.test.py'], { cwd: root, stdio: 'inherit', env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } })
+process.exitCode = (result.status ?? 1) || (hook.status ?? 1)

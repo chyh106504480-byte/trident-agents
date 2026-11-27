@@ -14,3 +14,5 @@ argument-hint: "[项目目录]"
 3. 向用户展示检测到的项目情况和将要写入的内容；只有得到明确同意后，才去掉 `--dry-run` 再运行一次。
 4. 正式运行会执行基线检查。若它失败，说明失败的命令以及两种处理方式：先修复项目，或从 `trident.org.json` 的 `gate.commands` 中移除该命令。
 5. 写入后提醒用户先检查、提交生成的 `trident.org.json` 和 `.gitignore` 改动：`trident.org.json` 是受保护文件，没提交时第一个任务会被拒绝。
+
+只有用户明确要求满血模式时才使用 `--full`。请让用户本人确认 Google 条款风险，交由用户在自己的终端输入确认语或亲自传入 `--i-understand-antigravity-risk`，不得替用户输入或自行添加该参数。

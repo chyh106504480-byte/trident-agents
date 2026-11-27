@@ -27,7 +27,9 @@ const MIN_VISIBLE_TITLE_BAR_AREA_RATIO = 0.2
 
 /** How long to wait for the kernel to reap the hub after SIGKILL. */
 const SIGKILL_GRACE_MS = 3_000
-const HUB_URL_PATTERN = /^trident:\s+(http:\/\/127\.0\.0\.1:\d+\/\?token=\S+)\s*$/
+// The hub stopped printing `?token=` (54c9f6e) so logs never hold it; the page gets the
+// token from the hub's boot script, so the bare URL is enough. Older hubs still match.
+const HUB_URL_PATTERN = /^trident:\s+(http:\/\/127\.0\.0\.1:\d+\/)(?:\?token=\S+)?\s*$/
 
 let mainWindow: BrowserWindow | null = null
 let hubProcess: ChildProcess | null = null
@@ -300,6 +302,22 @@ function installMenu(): void {
         { label: '隐藏 Trident', role: 'hide' },
         { type: 'separator' },
         { label: '退出 Trident', role: 'quit' },
+      ],
+    },
+    {
+      // On macOS ⌘C / ⌘V / ⌘X / ⌘A / ⌘Z reach a text field only through these menu roles;
+      // without this menu, pasting into the composer silently does nothing.
+      label: '编辑',
+      submenu: [
+        { label: '撤销', role: 'undo' },
+        { label: '重做', role: 'redo' },
+        { type: 'separator' },
+        { label: '剪切', role: 'cut' },
+        { label: '拷贝', role: 'copy' },
+        { label: '粘贴', role: 'paste' },
+        { label: '粘贴并匹配样式', role: 'pasteAndMatchStyle' },
+        { label: '删除', role: 'delete' },
+        { label: '全选', role: 'selectAll' },
       ],
     },
     {

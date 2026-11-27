@@ -12,6 +12,14 @@ import { quotaHoldKey } from './studio/quota-holds.js'
 import type { AgentRow, ServerMessage } from './api'
 import type { CompareModels } from './compare-models.js'
 import { readDrafts, writeDrafts } from './draft-storage.js'
+import {
+  MAX_PROMPT_IMAGES,
+  imageUnsupportedReason,
+  isUserImageMessage,
+  prepareImageFiles,
+  type DraftImage,
+  type FileLike,
+} from './prompt-images.js'
 import { clearUnread, clearVisibleUnread, markUnread, shouldMarkUnread } from './unread.js'
 import { mergeStepSnapshot, shouldReplaceTask, upsertStep } from './task-board.js'
 
@@ -46,6 +54,14 @@ export type CompareHistoryEntry = {
   followUps?: CompareFollowUp[]
 }
 
+type MessageEvent = Extract<StoredEvent, { kind: 'message' }>
+type RetryPosition = {
+  through: number
+  pendingUser: MessageEvent | null
+  turn: { promptId: string; question: MessageEvent } | null
+  message: MessageEvent | null
+}
+
 /** Complete client-side state derived from REST snapshots and WebSocket events. */
 export type State = {
   connection: 'connecting' | 'open' | 'closed'
@@ -65,8 +81,10 @@ export type State = {
   historyLoaded: ReadonlySet<string>
   /** Session ids currently in front of the user, as reported by the active layout. */
   visibleSessionIds: string[]
-  /** Per-session event log, capped at 2000 entries each. */
+  /** Recent events plus pinned user messages needed for the transcript. */
   events: Record<string, StoredEvent[]>
+  /** Retry targets are independent of transcript eviction and empty after an unfilled event gap. */
+  retryPositions: Record<string, RetryPosition>
   /** Assistant/thought text currently streaming, keyed by session. */
   streaming: Record<string, { assistant: string; thought: string }>
   permissions: PendingPermission[]
@@ -80,6 +98,12 @@ export type State = {
    * something and it was simply gone.
    */
   drafts: Record<string, string>
+  /** Unsent image attachments per session, kept in memory so layout/tab/session switches never drop or mix them. */
+  draftImages: Record<string, DraftImage[]>
+  /** Number of in-flight image read batches per session, used to block premature submission while files decode. */
+  readingImages: Record<string, number>
+  /** Latest attachment or composer error per session, isolated across conversations. */
+  composerErrors: Record<string, string>
   /**
    * Sessions with a retry request in flight, keyed by session id.
    *
@@ -184,6 +208,13 @@ type StreamRole = (typeof streamRoles)[number]
 type TurnMessages = Record<StreamRole, boolean>
 
 const turnMessages = new Map<string, TurnMessages>()
+let retryHistoryGeneration = 0
+type ImageReadQueue = {
+  tail: Promise<void>
+  controller: AbortController
+  errors: string[]
+}
+const sessionImageQueues = new Map<string, ImageReadQueue>()
 /**
  * Sessions removed during this page's life. A history request already on its way
  * when its session went must not write that session back into the store.
@@ -198,6 +229,8 @@ const removedSessionIds = new Set<string>()
  */
 let sessionsRequestCount = 0
 let appliedSessionsRequest = 0
+/** Sessions this page adopted, keyed to the request count at adoption: older lists predate them. */
+const adoptedSessions = new Map<string, number>()
 
 // A completed newer task request wins even when it failed, so an older result cannot
 // clear the error or replace the records the board is already showing.
@@ -257,9 +290,13 @@ export function createInitialState(): State {
     historyLoaded: new Set<string>(),
     visibleSessionIds: [],
     events: {},
+    retryPositions: {},
     streaming: {},
     permissions: [],
     drafts: readDrafts(),
+    draftImages: {},
+    readingImages: {},
+    composerErrors: {},
     retrying: {},
     retryErrors: {},
     queuedPrompts: {},
@@ -311,6 +348,57 @@ const replaceState = (next: State): void => {
 const appendCapped = <T>(items: T[], item: T, limit: number): T[] => {
   const next = [...items, item]
   return next.length > limit ? next.slice(next.length - limit) : next
+}
+
+/** The transcript keeps original images and the latest question visible even after a long turn. */
+const capSessionEvents = (events: StoredEvent[], limit: number): StoredEvent[] => {
+  if (events.length <= limit) return events
+  const tailStart = events.length - limit
+  const lastUserIndex = events.findLastIndex(
+    (event) => event.kind === 'message' && event.role === 'user',
+  )
+  const pinned = events
+    .slice(0, tailStart)
+    .filter((event, index) => index === lastUserIndex || isUserImageMessage(event))
+  return pinned.length === 0 ? events.slice(tailStart) : [...pinned, ...events.slice(tailStart)]
+}
+
+const appendSessionEvent = (
+  events: StoredEvent[],
+  event: StoredEvent,
+  limit: number,
+): StoredEvent[] => capSessionEvents([...events, event], limit)
+
+const emptyRetryPosition: RetryPosition = { through: 0, pendingUser: null, turn: null, message: null }
+
+const advanceRetryPosition = (previous = emptyRetryPosition, event: StoredEvent): RetryPosition => {
+  if (event.seq <= previous.through) return previous
+  const prior = event.seq === previous.through + 1 ? previous : emptyRetryPosition
+  let { turn, message } = prior
+  if (event.kind === 'turn.start') {
+    // Only the immediately preceding user event is the hub's prompt. ACP also emits user chunks mid-turn.
+    message = prior.pendingUser
+    turn = message ? { promptId: event.promptId, question: message } : null
+  } else if (event.kind === 'turn.end') {
+    message = turn?.promptId === event.promptId ? turn.question : null
+  }
+  const pendingUser = event.kind === 'message' && event.role === 'user' ? event : null
+  return { through: event.seq, pendingUser, turn, message }
+}
+
+const restoreRetryPosition = (
+  previous: RetryPosition | undefined,
+  loaded: StoredEvent[],
+  merged: StoredEvent[],
+): RetryPosition => {
+  // A delayed snapshot may predate a confirmed live turn whose start has since left the transcript.
+  if (previous?.message && previous.through > (loaded.at(-1)?.seq ?? 0)) return previous
+  let position = emptyRetryPosition
+  for (const [index, event] of merged.entries()) {
+    // Synthesized transcript messages sort just before the stored turn.end with the same sequence.
+    if (merged[index + 1]?.seq !== event.seq) position = advanceRetryPosition(position, event)
+  }
+  return position
 }
 
 const foldCommittedThoughtDeltas = (events: StoredEvent[]): StoredEvent[] => {
@@ -521,8 +609,26 @@ export const actions: {
    * `selectedId` pointing at something that no longer exists.
    */
   removeSession(id: string): void
+  /**
+   * Adds a record the hub just returned (e.g. from creating the session), or fills in its tags.
+   * The `session.created` event carries no tags, so without this a fresh session can briefly
+   * look like someone else's and land in the roster's folded list.
+   */
+  adoptSession(session: SessionRecord): void
   /** Records unsent input for a session; an empty string forgets it. */
   setDraft(sessionId: string, text: string): void
+  /** Validate and attach files to one session sequentially so concurrent drops/pastes preserve order and cap. */
+  attachDraftFiles(
+    sessionId: string,
+    files: readonly FileLike[],
+    opts: { closed?: boolean; acceptsImages: boolean; agentName: string; readTimeoutMs?: number },
+  ): Promise<void>
+  /** Remove a single attached draft image by id while keeping remaining attachments in order. */
+  removeDraftImage(sessionId: string, imageId: string): void
+  /** Remove only the draft image ids that were sent, leaving any newer attachments intact. */
+  removeDraftImages(sessionId: string, imageIds: readonly string[]): void
+  /** Record, or clear with null, the latest composer/attachment error for a session. */
+  setComposerError(sessionId: string, message: string | null): void
   /**
    * Mark a session's retry as in flight and clear its previous failure.
    *
@@ -570,6 +676,10 @@ export const actions: {
         agents: message.agents,
         sessions: message.sessions,
         drafts,
+        draftImages: pruneBySession(state.draftImages, message.sessions),
+        retryPositions: pruneBySession(state.retryPositions, message.sessions),
+        readingImages: pruneBySession(state.readingImages, message.sessions),
+        composerErrors: pruneBySession(state.composerErrors, message.sessions),
         // Another client may have deleted sessions while this one was away; their
         // retry and unread state would otherwise linger forever.
         retrying: pruneBySession(state.retrying, message.sessions),
@@ -605,9 +715,13 @@ export const actions: {
     } else if (typeof sessionId === 'string') {
       next = {
         ...next,
+        retryPositions: {
+          ...next.retryPositions,
+          [sessionId]: advanceRetryPosition(next.retryPositions[sessionId], event),
+        },
         events: {
           ...next.events,
-          [sessionId]: appendCapped(next.events[sessionId] ?? [], event, maxSessionEvents),
+          [sessionId]: appendSessionEvent(next.events[sessionId] ?? [], event, maxSessionEvents),
         },
       }
     }
@@ -675,14 +789,14 @@ export const actions: {
 
         let events = next.events[event.sessionId] ?? []
         if (synthesized.length > 0) {
-          events = foldCommittedThoughtDeltas([
-            ...events.slice(0, -1),
-            ...synthesized,
-            event,
-          ])
-          if (events.length > maxSessionEvents) {
-            events = events.slice(events.length - maxSessionEvents)
-          }
+          events = capSessionEvents(
+            foldCommittedThoughtDeltas([
+              ...events.slice(0, -1),
+              ...synthesized,
+              event,
+            ]),
+            maxSessionEvents,
+          )
         }
 
         turnMessages.delete(event.sessionId)
@@ -809,6 +923,11 @@ export const actions: {
   },
   setConnection: (connection) => {
     if (state.connection === connection) return
+    if (connection === 'closed') {
+      retryHistoryGeneration += 1
+      replaceState({ ...state, connection, retryPositions: {} })
+      return
+    }
     replaceState({ ...state, connection })
   },
   select: (selectedId) => {
@@ -831,13 +950,28 @@ export const actions: {
     })
   },
 
+  adoptSession: (session) => {
+    const existing = state.sessions.find((candidate) => candidate.id === session.id)
+    // Live events may already have moved the record on (model, status); only fill what the event lacked.
+    const adopted = existing ? { ...existing, tags: existing.tags.length > 0 ? existing.tags : session.tags } : session
+    // A list asked for before this record existed would drop it, and the selection with it.
+    adoptedSessions.set(session.id, ++sessionsRequestCount)
+    replaceState({ ...state, sessions: upsertSession(state.sessions, adopted) })
+  },
   removeSession: (id) => {
     turnMessages.delete(id)
+    const imageQueue = sessionImageQueues.get(id)
+    sessionImageQueues.delete(id)
+    imageQueue?.controller.abort()
     removedSessionIds.add(id)
     const state = getState()
     const { [id]: _events, ...events } = state.events
+    const { [id]: _retryPosition, ...retryPositions } = state.retryPositions
     const { [id]: _streaming, ...streaming } = state.streaming
     const { [id]: _draft, ...drafts } = state.drafts
+    const { [id]: _draftImages, ...draftImages } = state.draftImages
+    const { [id]: _readingImages, ...readingImages } = state.readingImages
+    const { [id]: _composerError, ...composerErrors } = state.composerErrors
     const { [id]: _retrying, ...retrying } = state.retrying
     const { [id]: _retryError, ...retryErrors } = state.retryErrors
     const { [id]: _queued, ...queuedPrompts } = state.queuedPrompts
@@ -850,9 +984,13 @@ export const actions: {
       ...state,
       sessions: state.sessions.filter((session) => session.id !== id),
       events,
+      retryPositions,
       streaming,
       permissions: state.permissions.filter((permission) => permission.sessionId !== id),
       drafts,
+      draftImages,
+      readingImages,
+      composerErrors,
       retrying,
       retryErrors,
       queuedPrompts,
@@ -875,6 +1013,144 @@ export const actions: {
     }
     replaceState({ ...current, drafts: { ...current.drafts, [sessionId]: text } })
     scheduleDraftWrite(sessionId)
+  },
+  attachDraftFiles: async (sessionId, files, opts) => {
+    if (files.length === 0) return
+    if (removedSessionIds.has(sessionId) && !state.sessions.some((session) => session.id === sessionId)) return
+    if (opts.closed) {
+      actions.setComposerError(sessionId, '这个会话已经关闭')
+      return
+    }
+    if (!opts.acceptsImages) {
+      actions.setComposerError(sessionId, imageUnsupportedReason(opts.agentName))
+      return
+    }
+
+    const activeQueue = sessionImageQueues.get(sessionId)
+    const queue: ImageReadQueue = activeQueue ?? {
+      tail: Promise.resolve(),
+      controller: new AbortController(),
+      errors: [],
+    }
+    const { signal } = queue.controller
+    const run = queue.tail
+      .catch(() => undefined)
+      .then(async () => {
+        if (signal.aborted) return
+        if (removedSessionIds.has(sessionId) && !state.sessions.some((session) => session.id === sessionId)) return
+
+        const existingCount = (getState().draftImages[sessionId] ?? []).length
+        const result = await prepareImageFiles(files, {
+          existingCount,
+          signal,
+          readTimeoutMs: opts.readTimeoutMs,
+        })
+        if (result.status === 'cancelled' || signal.aborted) return
+        const { accepted, errors } = result
+        if (removedSessionIds.has(sessionId) && !state.sessions.some((session) => session.id === sessionId)) return
+
+        const current = getState()
+        const existing = current.draftImages[sessionId] ?? []
+        const available = Math.max(0, MAX_PROMPT_IMAGES - existing.length)
+        const kept = accepted.slice(0, available)
+        const overflow = accepted
+          .slice(available)
+          .map((image) => `「${image.name}」超出数量限制（每条消息最多 ${MAX_PROMPT_IMAGES} 张图片）`)
+        queue.errors = queue.errors.concat(errors, overflow)
+
+        const nextDraftImages =
+          kept.length > 0
+            ? { ...current.draftImages, [sessionId]: [...existing, ...kept] }
+            : current.draftImages
+        const nextComposerErrors =
+          queue.errors.length > 0
+            ? { ...current.composerErrors, [sessionId]: queue.errors.join('；') }
+            : current.composerErrors
+
+        if (nextDraftImages !== current.draftImages || nextComposerErrors !== current.composerErrors) {
+          replaceState({
+            ...current,
+            draftImages: nextDraftImages,
+            composerErrors: nextComposerErrors,
+          })
+        }
+      })
+      .catch(() => {
+        // Cancelled reads on session removal settle silently.
+      })
+      .finally(() => {
+        if (sessionImageQueues.get(sessionId) !== queue) return
+        const current = getState()
+        const remaining = (current.readingImages[sessionId] ?? 1) - 1
+        if (remaining <= 0) {
+          sessionImageQueues.delete(sessionId)
+          if (current.readingImages[sessionId] !== undefined) {
+            const { [sessionId]: _done, ...readingImages } = current.readingImages
+            replaceState({ ...current, readingImages })
+          }
+        } else {
+          replaceState({
+            ...current,
+            readingImages: { ...current.readingImages, [sessionId]: remaining },
+          })
+        }
+      })
+
+    queue.tail = run
+    sessionImageQueues.set(sessionId, queue)
+    if (!activeQueue) actions.setComposerError(sessionId, null)
+    const beforeQueue = getState()
+    replaceState({
+      ...beforeQueue,
+      readingImages: {
+        ...beforeQueue.readingImages,
+        [sessionId]: (beforeQueue.readingImages[sessionId] ?? 0) + 1,
+      },
+    })
+    await run
+  },
+  removeDraftImage: (sessionId, imageId) => {
+    const current = getState()
+    const existing = current.draftImages[sessionId]
+    if (!existing) return
+    const filtered = existing.filter((image) => image.id !== imageId)
+    if (filtered.length === existing.length) return
+    if (filtered.length === 0) {
+      const { [sessionId]: _empty, ...draftImages } = current.draftImages
+      replaceState({ ...current, draftImages })
+      return
+    }
+    replaceState({ ...current, draftImages: { ...current.draftImages, [sessionId]: filtered } })
+  },
+  removeDraftImages: (sessionId, imageIds) => {
+    if (imageIds.length === 0) return
+    const current = getState()
+    const existing = current.draftImages[sessionId]
+    if (!existing) return
+    const removeSet = new Set(imageIds)
+    const filtered = existing.filter((image) => !removeSet.has(image.id))
+    if (filtered.length === existing.length) return
+    if (filtered.length === 0) {
+      const { [sessionId]: _empty, ...draftImages } = current.draftImages
+      replaceState({ ...current, draftImages })
+      return
+    }
+    replaceState({ ...current, draftImages: { ...current.draftImages, [sessionId]: filtered } })
+  },
+  setComposerError: (sessionId, message) => {
+    const current = getState()
+    if (message === null) {
+      if (current.composerErrors[sessionId] === undefined) return
+      const { [sessionId]: _cleared, ...composerErrors } = current.composerErrors
+      replaceState({ ...current, composerErrors })
+      return
+    }
+    if (removedSessionIds.has(sessionId) && !current.sessions.some((session) => session.id === sessionId)) return
+    if (current.composerErrors[sessionId] === message) return
+    replaceState({
+      ...current,
+      composerErrors: { ...current.composerErrors, [sessionId]: message },
+    })
   },
   queuePrompt: (sessionId, text) => {
     const current = getState()
@@ -935,21 +1211,26 @@ export const actions: {
     replaceState({ ...current, compare })
   },
   loadEvents: async (sessionId) => {
+    const generation = retryHistoryGeneration
+    // After a disconnect only a snapshot requested on the new connection can identify missed prompts.
+    const canRestoreRetry = generation === 0 || state.connection === 'open'
     const loaded = await api.events(sessionId)
     // Deleted, or dropped by a newer snapshot, while this request was in flight: writing
     // its history back would resurrect a session that is gone. A session the current list
     // shows is not gone, whatever an earlier list said.
     if (removedSessionIds.has(sessionId) && !state.sessions.some((session) => session.id === sessionId)) return
     const current = state
-    const merged = foldCompletedStreams(mergeEventsBySeq(loaded, current.events[sessionId] ?? []))
+    const ordered = mergeEventsBySeq(loaded, current.events[sessionId] ?? [])
+    const merged = foldCompletedStreams(ordered)
     const rebuiltPermissions = pendingPermissions(sessionId, merged)
-    const capped = merged.length > maxSessionEvents
-      ? merged.slice(merged.length - maxSessionEvents)
-      : merged
+    const capped = capSessionEvents(merged, maxSessionEvents)
     const streaming = restoreTurnState(sessionId, merged)
     replaceState({
       ...current,
       events: { ...current.events, [sessionId]: capped },
+      retryPositions: canRestoreRetry && generation === retryHistoryGeneration
+        ? { ...current.retryPositions, [sessionId]: restoreRetryPosition(current.retryPositions[sessionId], loaded, ordered) }
+        : current.retryPositions,
       historyLoaded: current.historyLoaded.has(sessionId)
         ? current.historyLoaded
         : new Set([...current.historyLoaded, sessionId]),
@@ -966,10 +1247,16 @@ export const actions: {
   },
   refreshSessions: async () => {
     const request = ++sessionsRequestCount
-    const sessions = await api.sessions()
+    const listed = await api.sessions()
     // A list asked for later (another refresh, or a hello) has already been applied.
     if (request < appliedSessionsRequest) return
     appliedSessionsRequest = request
+    // Everything else in this list applies; a session adopted after it was asked for is kept.
+    const sessions = [...listed, ...state.sessions.filter((session) =>
+      (adoptedSessions.get(session.id) ?? 0) > request && !listed.some((item) => item.id === session.id))]
+    for (const [id, at] of adoptedSessions) {
+      if (at < request) adoptedSessions.delete(id)
+    }
     rememberRemovedSessions(state.sessions, sessions)
     const previousDrafts = state.drafts
     const drafts = pruneDrafts(previousDrafts, sessions)
@@ -977,6 +1264,10 @@ export const actions: {
       ...state,
       sessions,
       drafts,
+      draftImages: pruneBySession(state.draftImages, sessions),
+      retryPositions: pruneBySession(state.retryPositions, sessions),
+      readingImages: pruneBySession(state.readingImages, sessions),
+      composerErrors: pruneBySession(state.composerErrors, sessions),
       retrying: pruneBySession(state.retrying, sessions),
       retryErrors: pruneBySession(state.retryErrors, sessions),
       queuedPrompts: pruneBySession(state.queuedPrompts, sessions),

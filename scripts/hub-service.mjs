@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { execFile } from 'node:child_process'
 import { constants as fsConstants, statSync } from 'node:fs'
-import { access, mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
+import { access, mkdir, open, readFile, unlink, writeFile } from 'node:fs/promises'
 import { createConnection } from 'node:net'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
@@ -9,9 +9,13 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { DEFAULT_PORT, TridentError } from '@trident/protocol'
 
+import {
+  antigravityLoginCommand, confirmAntigravityRisk, hasAntigravityLogin, prepareAntigravityLoginHome, RISK_FLAG,
+} from './antigravity-risk.mjs'
+
 const LABEL = 'com.trident.hub'
 const COMMANDS = new Set(['install', 'uninstall', 'start', 'stop', 'restart', 'status', 'logs'])
-const USAGE = '用法：node scripts/hub-service.mjs <install|uninstall|start|stop|restart|status|logs> [--dry-run] [--force] [-f]'
+const USAGE = '用法：node scripts/hub-service.mjs <install|uninstall|start|stop|restart|status|logs> [--dry-run] [--force] [-f] [--full|--no-full] [--i-understand-antigravity-risk]'
 /** Commands that stop or replace a running hub, and so interrupt whatever it is doing. */
 const INTERRUPTING = new Set(['install', 'uninstall', 'stop', 'restart'])
 const BUSY_TASK_STATUSES = ['preparing', 'implementing', 'gating', 'reviewing']
@@ -203,10 +207,14 @@ export function parseCliArgs(argv) {
   let dryRun = false
   let follow = false
   let force = false
+  let full
+  let acknowledged = false
   for (const arg of argv.slice(1)) {
     if (arg === '--dry-run' && !dryRun) dryRun = true
     else if (arg === '-f' && !follow) follow = true
     else if (arg === '--force' && !force) force = true
+    else if ((arg === '--full' || arg === '--no-full') && full === undefined) full = arg === '--full'
+    else if (arg === RISK_FLAG && !acknowledged) acknowledged = true
     else throw new TridentError('bad_request', `不认识参数：${arg}`, { usage: true })
   }
   if (dryRun && command !== 'install' && command !== 'uninstall') {
@@ -218,7 +226,10 @@ export function parseCliArgs(argv) {
   if (force && !INTERRUPTING.has(command)) {
     throw new TridentError('bad_request', '--force 只适用于 install、uninstall、stop 和 restart。', { usage: true })
   }
-  return { command, dryRun, follow, force }
+  if ((full !== undefined && command !== 'install') || (acknowledged && full !== true)) {
+    throw new TridentError('bad_request', `--full 和 --no-full 只适用于 install，${RISK_FLAG} 只能与 --full 一起使用。`, { usage: true })
+  }
+  return { command, dryRun, follow, force, full, acknowledged }
 }
 
 function resolveDataDir(home, env) {
@@ -277,9 +288,21 @@ async function readLog(files, logPath) {
   }
 }
 
+async function readServicePlist(path, signal) {
+  const file = await open(path, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK)
+  try {
+    if (!(await file.stat()).isFile()) {
+      throw new TridentError('bad_request', `Hub 服务 plist 必须是普通文件：${path}。`)
+    }
+    return await file.readFile({ encoding: 'utf8', signal })
+  } finally {
+    await file.close()
+  }
+}
+
 async function readInstalledEnvironment(deps, plistPath) {
   try {
-    return parsePlistEnvironment(await deps.files.readFile(plistPath))
+    return parsePlistEnvironment(await deps.files.readPlist(plistPath, AbortSignal.any([deps.signal, AbortSignal.timeout(2_000)])))
   } catch (error) {
     if (error?.code === 'ENOENT') return {}
     throw TridentError.from(error)
@@ -426,6 +449,41 @@ async function runHubServiceInner(argv, overrides = {}) {
   }
 
   const paths = pathsFor(deps)
+  if (options.command === 'install' && !await fileExists(deps.files, paths.entry)) {
+    throw new TridentError('bad_request', `未找到 ${paths.entry}。请先运行 npm run build。`)
+  }
+  // Risk confirmation can take minutes. Inspect and guard the service after it finishes.
+  let confirmed = false
+  const fullFromEnv = options.command === 'install' && options.full === undefined && deps.env.TRIDENT_ANTIGRAVITY === '1'
+  if (!options.dryRun && (options.full || fullFromEnv)) {
+    const installedEnvironment = await readInstalledEnvironment(deps, paths.plist)
+    if (options.full || installedEnvironment.TRIDENT_ANTIGRAVITY !== '1') {
+      try {
+        await confirmAntigravityRisk({
+          home: deps.home,
+          acknowledged: options.acknowledged,
+          input: deps.input,
+          output: deps.output,
+          print: deps.print,
+          signal: deps.signal,
+        })
+      } catch (error) {
+        if (error instanceof TridentError && error.code === 'bad_request') {
+          throw new TridentError(error.code, `${error.message} 请运行 npm run hub -- install --full ${RISK_FLAG}。`)
+        }
+        throw error
+      }
+      await prepareAntigravityLoginHome(deps.home)
+      if (!await hasAntigravityLogin(deps.home)) {
+        throw new TridentError('agent_unavailable', [
+          'Antigravity 专用 HOME 尚未登录。请在终端运行：',
+          antigravityLoginCommand(deps.home),
+          '用 Google 账号登录后退出，再运行 npm run hub -- install --full。',
+        ].join('\n'))
+      }
+      confirmed = true
+    }
+  }
   const plist = renderPlist(deps)
   const state = await inspectService(deps, paths)
   const plan = planCommands(options.command, {
@@ -436,15 +494,20 @@ async function runHubServiceInner(argv, overrides = {}) {
   })
 
   if (options.command === 'install') {
-    const plist = renderPlist({ ...deps, env: { ...deps.env, PATH: sanitizePath(deps.env.PATH) } })
-    if (!await fileExists(deps.files, paths.entry)) {
-      throw new TridentError('bad_request', `未找到 ${paths.entry}。请先运行 npm run build。`)
-    }
     const port = resolvePort(deps.env)
     const agentRunning = state.loaded && state.state === 'running'
     const installedEnvironment = state.installed
       ? await readInstalledEnvironment(deps, paths.plist)
       : {}
+    const alreadyEnabled = installedEnvironment.TRIDENT_ANTIGRAVITY === '1'
+    if (fullFromEnv && !options.dryRun && !confirmed && !alreadyEnabled) {
+      throw new TridentError('conflict', '安装期间 agy 开关已被关闭。请重新运行 npm run hub -- install --full 确认后启用。')
+    }
+    const enabled = options.full ?? (confirmed || (options.dryRun && fullFromEnv) || alreadyEnabled)
+    const env = { ...deps.env, PATH: sanitizePath(deps.env.PATH) }
+    if (enabled) env.TRIDENT_ANTIGRAVITY = '1'
+    else delete env.TRIDENT_ANTIGRAVITY
+    const plist = renderPlist({ ...deps, env })
     const runningAgentOwnsPort = agentRunning && resolvePort(installedEnvironment) === port
     if (!runningAgentOwnsPort && port > 0 && await deps.probePort(port, deps.signal)) {
       throw new TridentError('bad_request', `端口 ${port} 已有其他服务响应。请先停止占用该端口的服务；如果是手动启动的 hub，请先停止它。`)
@@ -608,6 +671,7 @@ export function createDefaultDependencies() {
       ),
       mkdir: (path) => mkdir(path, { recursive: true }),
       readFile: (path) => readFile(path, 'utf8'),
+      readPlist: readServicePlist,
       writeFile: (path, body) => writeFile(path, body, 'utf8'),
       unlink: (path) => unlink(path).catch((error) => {
         if (error?.code !== 'ENOENT') throw error

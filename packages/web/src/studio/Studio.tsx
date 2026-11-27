@@ -16,7 +16,10 @@ import {
   setTurnNotificationsEnabled,
   turnNotificationsEnabled,
 } from '../turn-notifications.js'
+import { nativeActions, pollWhileVisible, useNative } from '../claude-native-store.js'
 import { Avatar } from './Avatar.js'
+import { desktopGroups } from './claude-native.js'
+import { ClaudeConversationView } from './ClaudeConversation.js'
 import { createAgentCatalogRefresh } from './agent-catalog.js'
 import { Conversation } from './Conversation.js'
 import { DesktopConnections } from './DesktopConnections.js'
@@ -188,6 +191,9 @@ export function Studio() {
   const [createError, setCreateError] = useState<string | null>(null)
   const [members, setMembers] = useState<OrgMember[]>([])
   const [now, setNow] = useState(() => Date.now())
+  const nativeSelected = useNative((s) => s.selected)
+  const nativeList = useNative((s) => s.conversations)
+  const nativeListError = useNative((s) => s.listError)
 
   const agents = useStore((s) => s.agents)
   const sessions = useStore((s) => s.sessions)
@@ -272,8 +278,36 @@ export function Studio() {
     setRenamingTitle(false)
   }, [selectedId])
 
+  // The machine's Claude Code conversations: read once the page opens, then every minute (holders change).
+  useEffect(() => {
+    void nativeActions.loadConversations()
+    return pollWhileVisible(() => void nativeActions.loadConversations(), 60_000)
+  }, [])
+  // Opening a Trident session by any route (roster, notification, restore) leaves the read-only view.
+  const shownSession = useRef(selectedId)
+  useEffect(() => {
+    if (shownSession.current === selectedId) return
+    shownSession.current = selectedId
+    nativeActions.select(null)
+  }, [selectedId])
+  const desktopFold = useMemo(
+    () => ({
+      groups: desktopGroups(nativeList ?? []),
+      selectedId: nativeSelected,
+      error: nativeListError,
+      now,
+      onSelect: (nativeId: string) => {
+        nativeActions.select(nativeId)
+        setTab('chat')
+        setRailOpen(false)
+      },
+      onExpand: () => void nativeActions.loadConversations(),
+    }),
+    [nativeList, nativeSelected, nativeListError, now],
+  )
+
   // The chat tab is what is in front of the boss; that is what clears a conversation's unread mark.
-  const chatShown = current !== null && tab === 'chat'
+  const chatShown = current !== null && tab === 'chat' && nativeSelected === null
   useLayoutEffect(() => {
     actions.setVisibleSessionIds(chatShown && selectedId ? [selectedId] : [])
     return () => actions.setVisibleSessionIds([])
@@ -306,6 +340,7 @@ export function Studio() {
   }, [railOpen])
 
   const select = (id: string): void => {
+    nativeActions.select(null)
     actions.select(id)
     setRailOpen(false)
   }
@@ -317,10 +352,13 @@ export function Studio() {
   }
 
   const closeSession = async (id: string): Promise<void> => {
-    const next = selectionAfterClose(id, getState().sessions)
     await api.remove(id)
+    // Decide before removeSession, which clears the selection when it removes the selected session.
+    // With nothing selected (only folded sessions, say), closing one must not open another.
+    const wasSelected = getState().selectedId === id
+    const next = selectionAfterClose(id, getState().sessions)
     actions.removeSession(id)
-    if (getState().selectedId === null || getState().selectedId === id) actions.select(next)
+    if (wasSelected) actions.select(next)
   }
 
   const newTopic = async (agentId: string): Promise<void> => {
@@ -329,6 +367,7 @@ export function Studio() {
     // An untouched 「新话题」 is reused rather than piling up empties.
     const spare = findReusableEmptyTopic(sessions, getState().events, agentId)
     if (spare) {
+      nativeActions.select(null)
       actions.select(spare)
       setTab('chat')
       setRailOpen(false)
@@ -351,6 +390,8 @@ export function Studio() {
         ...(picked.model ? { model: picked.model } : {}),
         title: defaultShortName,
       })
+      actions.adoptSession(created)
+      nativeActions.select(null)
       actions.select(created.id)
       rememberNewSessionDefaults(agentId, picked)
       setTab('chat')
@@ -405,12 +446,13 @@ export function Studio() {
                 </m.div>
               ) : null}
             </AnimatePresence>
-            <button type="button" className="desktop-entry" onClick={() => { setTab('desktop'); setRailOpen(false) }}>原聊天互联</button>
+            <button type="button" className="desktop-entry" onClick={() => { nativeActions.select(null); setTab('desktop'); setRailOpen(false) }}>原聊天互联</button>
             <NewChat agents={roster} creatingFor={creatingFor} onNew={(id) => void newTopic(id)} />
             <div className="label">员工</div>
             <Roster
               agents={roster}
-              selectedId={selectedId}
+              selectedId={nativeSelected ? null : selectedId}
+              desktop={desktopFold}
               creatingFor={creatingFor}
               onSelect={select}
               onNew={(id) => void newTopic(id)}
@@ -458,7 +500,13 @@ export function Studio() {
               <button className="tr" type="button" aria-label="员工列表" onClick={() => setRailOpen((v) => !v)}>
                 ☰
               </button>
-              {current && currentAgent ? (
+              {nativeSelected ? (
+                <>
+                  <span>{agentProfiles.claude.name}</span>
+                  <span>›</span>
+                  <span>桌面版对话</span>
+                </>
+              ) : current && currentAgent ? (
                 <>
                   <span>{agentProfiles[currentAgent].name}</span>
                   <span>›</span>
@@ -471,7 +519,7 @@ export function Studio() {
                 <span>新界面</span>
               )}
             </div>
-            {current && currentAgent ? (
+            {current && currentAgent && !nativeSelected ? (
               <div className="titlebar">
                 <h2>
                   {renamingTitle ? (
@@ -516,14 +564,24 @@ export function Studio() {
             ) : null}
             <AnimatePresence mode="wait" initial={false}>
               <m.div
-                key={`${current?.id ?? 'none'}:${tab}`}
+                key={nativeSelected ? `native:${nativeSelected}` : `${current?.id ?? 'none'}:${tab}`}
                 className="cv-fill"
                 initial={{ opacity: 0, y: 6 }}
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: -4 }}
                 transition={{ duration: 0.16, ease: 'easeOut' }}
               >
-            {tab === 'desktop' ? <div className="scroll"><DesktopConnections /></div> : current && currentAgent && tab === 'chat' ? (
+            {tab === 'desktop' ? <div className="scroll"><DesktopConnections /></div> : nativeSelected ? (
+              <ClaudeConversationView
+                nativeId={nativeSelected}
+                onAdopted={(session) => {
+                  actions.adoptSession(session)
+                  select(session.id)
+                  setTab('chat')
+                  void actions.refreshSessions().catch(() => undefined)
+                }}
+              />
+            ) : current && currentAgent && tab === 'chat' ? (
               <Conversation session={current} agent={currentAgent} />
             ) : (
               <div className="scroll">
@@ -543,7 +601,7 @@ export function Studio() {
                               <Avatar key={r.id} agent={r.id} size={44} />
                             ))}
                           </div>
-                          还没有对话。点左上角的「＋ 新对话」开始。
+                          还没有你开的对话。点左上角的「＋ 新对话」开始；员工之间的会话收在各自的「其他会话」里。
                         </>
                       ) : (
                         '正在连接…'
@@ -559,12 +617,15 @@ export function Studio() {
           </section>
           <aside className="info">
             <InfoPanel
-              session={current}
+              session={nativeSelected ? null : current}
               agent={currentAgent}
               members={members}
               awaiting={currentAgent ? (awaiting[currentAgent] ?? 0) : 0}
               now={now}
-              onOpenTasks={() => setTab('task')}
+              onOpenTasks={() => {
+                nativeActions.select(null)
+                setTab('task')
+              }}
             />
           </aside>
         </div>

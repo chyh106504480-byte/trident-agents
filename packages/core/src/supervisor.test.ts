@@ -23,7 +23,7 @@ import { createEventBus } from './event-bus.js'
 import { createLogger } from './logger.js'
 import { parseOrg } from './org.js'
 import { applySignal } from './task-state.js'
-import { renderTaskReport, reviewPrompt, reviewRetryPrompt } from './task-prompts.js'
+import { renderTaskReport, reviewPrompt, reviewRetryPrompt, revisePrompt } from './task-prompts.js'
 import { createTaskStore } from './task-store.js'
 import { createTaskSupervisor } from './task-supervisor.js'
 import {
@@ -1549,6 +1549,84 @@ describe('task supervisor', () => {
     assert.match(restarted.fakeHub.prompts[0]?.text ?? '', /上一次执行没有完成/)
     await closeSupervisorFixture(restarted)
   })
+
+  for (const mode of ['solo', 'lead'] as const) {
+    it(`resends the first ${mode} assignment on revise after a worker failure without output`, { timeout: 15_000 }, async () => {
+      const org = supervisorOrg({ review: false, checklist: [{ id: 'A01', text: '核对文件范围' }] })
+      const fixture = createSupervisorFixture(org)
+      try {
+        const failure = 'Codex 配置读取失败，退出码 1'
+        fixture.fakeHub.scripts.push(mode === 'solo'
+          ? { kind: 'prestart_error', message: failure }
+          : { kind: 'reply', stopReason: 'error', reply: '', error: failure })
+        const task = await assignSupervisorTask(fixture, { mode })
+        fixture.supervisor.start()
+        const stopped = await fixture.supervisor.wait(task.id, { timeoutMs: 5_000 })
+        assert.equal(stopped.task.attention?.message, failure)
+        const session = fixture.fakeHub.hub.session(stopped.task.workerSessionId!)
+        // Even a native thread ID is insufficient if the worker never finished an implementation.
+        if (mode === 'solo') fixture.fakeHub.sessions.set(session.id, { ...session, resumeId: 'thread-with-no-output' })
+        const note = mode === 'lead' ? '请按原验收标准重试' : undefined
+        await fixture.supervisor.decide(task.id, { action: 'revise', note }, 'claude')
+        const completed = await fixture.supervisor.wait(task.id, { timeoutMs: 5_000 })
+        assert.equal(completed.task.status, 'awaiting_acceptance')
+        const [first, retry] = fixture.fakeHub.prompts
+        assert.ok(first && retry)
+        assert.equal(retry.sessionId, first.sessionId)
+        const [assignment, format] = first.text.split('## 交回格式')
+        assert.ok(assignment && format)
+        assert.ok(retry.text.startsWith(assignment))
+        assert.equal(retry.text.split('## 交回格式')[1], format)
+        assert.ok(retry.text.includes(failure))
+        if (note) assert.ok(retry.text.includes(note))
+      } finally { await closeSupervisorFixture(fixture) }
+    })
+  }
+
+  it('recovers the previous implementation failure for a queued revise after restart', { timeout: 15_000 }, async () => {
+    const fixture = createSupervisorFixture(supervisorOrg({ review: false }))
+    try {
+      const task = await assignSupervisorTask(fixture)
+      const failure = '首次派单前进程退出'
+      const note = '已修复配置，请重试'
+      fixture.store.appendStep(task.id, makeStep({ kind: 'implement', cycle: 1, status: 'failed', error: failure }))
+      fixture.store.appendStep(task.id, makeStep({ kind: 'decision', cycle: 1, status: 'passed', decision: { by: 'claude', action: 'revise', note } }))
+      fixture.store.update({ ...task, cycle: 2 })
+      fixture.supervisor.start()
+      const revised = await fixture.supervisor.wait(task.id, { timeoutMs: 5_000 })
+      assert.equal(revised.task.status, 'awaiting_acceptance')
+      const prompt = fixture.fakeHub.prompts[0]!.text
+      for (const part of [task.brief, failure, note]) assert.ok(prompt.includes(part))
+    } finally { await closeSupervisorFixture(fixture) }
+  })
+
+  for (const [identity, externalId, resumeId] of [
+    ['with both IDs', 'ext_fake_1', 'completed-thread'],
+    ['without a resume ID', 'ext_fake_1', null],
+    ['without an external ID', null, 'completed-thread'],
+  ] as const) {
+    const resumable = externalId !== null && resumeId !== null
+    it(`sends a ${resumable ? 'continuation' : 'full assignment'} on revise after a completed Codex turn ${identity}`, { timeout: 15_000 }, async () => {
+      const org = supervisorOrg({ review: false })
+      const fixture = createSupervisorFixture(org)
+      try {
+        const task = await assignSupervisorTask(fixture)
+        fixture.supervisor.start()
+        const first = await fixture.supervisor.wait(task.id, { timeoutMs: 5_000 })
+        assert.equal(first.task.status, 'awaiting_acceptance')
+        const session = fixture.fakeHub.hub.session(first.task.workerSessionId!)
+        fixture.fakeHub.sessions.set(session.id, { ...session, externalId, resumeId })
+        const note = '核对最后一项'
+        await fixture.supervisor.decide(task.id, { action: 'revise', note }, 'claude')
+        const revised = await fixture.supervisor.wait(task.id, { timeoutMs: 5_000 })
+        assert.equal(revised.task.status, 'awaiting_acceptance')
+        const retry = fixture.fakeHub.prompts[1]!
+        assert.equal(retry.sessionId, session.id)
+        assert.equal(retry.text.includes(task.brief), !resumable)
+        if (resumable) assert.equal(retry.text, revisePrompt(task, org.project, note, null))
+      } finally { await closeSupervisorFixture(fixture) }
+    })
+  }
 
   it('queues an awaiting-acceptance revise and carries its required note into the revise prompt', async () => {
     const fixture = createSupervisorFixture(

@@ -34,7 +34,18 @@ test('mergeTextBlocks merges runs on both sides of an image block', () => {
   ]
   assert.deepEqual(mergeTextBlocks(content), [
     { type: 'text', text: 'ab' },
-    { type: 'image', mimeType: 'image/png' },
+    { type: 'image', mimeType: 'image/png', data: 'x' },
     { type: 'text', text: 'cd' },
+  ])
+})
+
+test('mergeTextBlocks preserves consecutive image blocks and their base64 data in order', () => {
+  const content: ContentBlock[] = [
+    { type: 'image', mimeType: 'image/png', data: 'AAAA' },
+    { type: 'image', mimeType: 'image/jpeg', data: 'BBBB' },
+  ]
+  assert.deepEqual(mergeTextBlocks(content), [
+    { type: 'image', mimeType: 'image/png', data: 'AAAA' },
+    { type: 'image', mimeType: 'image/jpeg', data: 'BBBB' },
   ])
 })

@@ -918,3 +918,30 @@ test('clearing all holds during REST refresh also clears previously unseen model
     assert.deepEqual(Object.values(getState().quotaHolds), [h])
   })
 })
+
+test('adoptSession fills tags the created event lacked, and survives a list asked for earlier', async () => {
+  actions.applyMessage({ type: 'hello', version: 'v10', cwdDefault: '/work', agents: [], sessions: [session('adopt-old'), session('adopt-deleted')] })
+  actions.applyMessage({ type: 'event', event: { kind: 'session.created', sessionId: 'adopt-new', agentId: 'codex', cwd: '/work', title: '新话题', seq: 1, ts: 5 } })
+  assert.deepEqual(getState().sessions.find((s) => s.id === 'adopt-new')?.tags, [])
+
+  // A refresh that was already in flight before the session existed answers late, without it.
+  let answer: (response: Response) => void = () => {}
+  const previousFetch = globalThis.fetch
+  globalThis.fetch = () => new Promise<Response>((resolve) => { answer = resolve })
+  try {
+    const stale = actions.refreshSessions()
+    actions.adoptSession(session('adopt-new', { agentId: 'codex', tags: ['opened-by:owner'] }))
+    assert.deepEqual(getState().sessions.find((s) => s.id === 'adopt-new')?.tags, ['opened-by:owner'])
+    // That list also says another client deleted adopt-deleted; that part still applies.
+    answer(new Response(JSON.stringify([session('adopt-old')])))
+    await stale
+  } finally {
+    globalThis.fetch = previousFetch
+  }
+  assert.deepEqual(getState().sessions.map((s) => s.id).sort(), ['adopt-new', 'adopt-old'])
+
+  // Tags that live events already delivered are not overwritten by the creation reply.
+  actions.applyMessage({ type: 'event', event: { kind: 'session.updated', sessionId: 'adopt-new', patch: { tags: ['opened-by:owner', 'pinned'] }, seq: 2, ts: 6 } })
+  actions.adoptSession(session('adopt-new', { agentId: 'codex', tags: ['opened-by:owner'] }))
+  assert.deepEqual(getState().sessions.find((s) => s.id === 'adopt-new')?.tags, ['opened-by:owner', 'pinned'])
+})

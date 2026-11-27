@@ -379,6 +379,7 @@ describe('ACP model selection and cancellable creation', () => {
       '    currentModel = request.params.modelId',
       '    reply(request.id, {})',
       "  } else if (request.method === 'session/prompt') {",
+      "    if (request.params.prompt.some(block => block.type === 'image')) appendFileSync(plan.report, JSON.stringify({ method: 'imagePrompt', params: request.params }) + '\\n')",
       '    if (plan.crashOnce && !existsSync(plan.marker)) {',
       "      writeFileSync(plan.marker, 'crashed')",
       '      process.exit(0)',
@@ -523,6 +524,31 @@ exec "$@"
     return readFileSync(report, 'utf8').trim().split('\n').filter(Boolean)
       .map((line) => JSON.parse(line) as { method: string; params: Record<string, unknown> })
   }
+
+  it('forwards ordered image prompts from the hub to Claude ACP and stores identical user content', { timeout: FAKE_AGENT_WAIT_MS * 4 }, async () => {
+    const fake = startLegacyFakeAgent()
+    const { hub, store } = createTestHub([fake.adapter.descriptor], { healthRefreshMs: 0 })
+    try {
+      const record = await hub.createSession('claude', { cwd: fake.project }, AbortSignal.timeout(FAKE_AGENT_WAIT_MS))
+      const images = [{ mimeType: 'image/png', data: 'AQ==' }, { mimeType: 'image/webp', data: 'Ag==' }]
+      const blocks = images.map(image => ({ type: 'image', ...image }))
+      const from = { actor: 'hub', via: 'prompt' } as const
+      for (const text of ['caption', '']) {
+        const turn = await hub.promptAndWait(record.id, text, { images, from, timeoutMs: FAKE_AGENT_WAIT_MS })
+        assert.equal(turn.stopReason, 'end_turn')
+        const expected = text ? [{ type: 'text', text }, ...blocks] : blocks
+        assert.deepEqual(recorded(fake.report).filter(entry => entry.method === 'imagePrompt').at(-1)?.params.prompt, expected)
+        const message = hub.events(record.id).filter(event => event.kind === 'message' && event.role === 'user').at(-1)
+        assert.ok(message?.kind === 'message')
+        assert.deepEqual(message.content, expected)
+        assert.deepEqual(message.from, from)
+      }
+    } finally {
+      await hub.dispose()
+      store.close()
+      await fake.stop()
+    }
+  })
 
   describe('Gemini isolated adapter lifecycle', () => {
     const spawns = (report: string) => recorded(report).filter((entry) => entry.method === 'spawn')

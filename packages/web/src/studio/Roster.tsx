@@ -1,7 +1,24 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
 import { AnimatePresence, m } from 'motion/react'
 import { Avatar } from './Avatar.js'
-import type { RosterAgent } from './studio-data.js'
+import { desktopGroupPreview, type DesktopGroup } from './claude-native.js'
+import { readOpenFolds, relativeTime, writeOpenFolds } from './studio-data.js'
+import type { RosterAgent, RosterSession } from './studio-data.js'
+
+/** The 「桌面版对话」 fold under Claude: the machine's Claude Code conversations Trident has no session for. */
+export type DesktopFold = {
+  groups: DesktopGroup[]
+  /** The conversation open in the main pane, if any. */
+  selectedId: string | null
+  error: string | null
+  now: number
+  onSelect: (nativeId: string) => void
+  /** Called when the fold is opened, so the list can be refreshed. */
+  onExpand: () => void
+}
+
+/** Fold-state key of the desktop list, kept with the 「其他会话」 folds. */
+const desktopFoldKey = 'claude:desktop'
 
 /**
  * Inline title editor shared by the roster rows and the conversation title.
@@ -88,6 +105,7 @@ export function Roster({
   onNew,
   onRename,
   onClose,
+  desktop,
 }: {
   agents: RosterAgent[]
   selectedId: string | null
@@ -96,18 +114,38 @@ export function Roster({
   onNew: (agentId: RosterAgent['id']) => void
   onRename: (id: string, title: string) => Promise<void>
   onClose: (id: string) => Promise<void>
+  desktop?: DesktopFold
 }) {
   const [open, setOpen] = useState<Record<string, boolean>>({})
+  // Each employee's 「其他会话」 starts folded; whatever the viewer leaves open stays open across reloads.
+  const [othersOpen, setOthersOpen] = useState<Record<string, boolean>>(() => readOpenFolds())
   const [menu, setMenu] = useState<MenuState>(null)
   const [confirming, setConfirming] = useState(false)
   const [editingId, setEditingId] = useState<string | null>(null)
   const [closeError, setCloseError] = useState<string | null>(null)
+  /** Projects in the desktop fold showing all their conversations rather than the newest few. */
+  const [groupsOpen, setGroupsOpen] = useState<Record<string, boolean>>({})
+  const desktopSelected = desktop?.selectedId ?? null
 
-  // Whoever owns the current conversation stays expanded, e.g. after a reload restores the selection.
-  const owner = agents.find((a) => a.sessions.some((s) => s.id === selectedId))?.id
+  // Whoever owns the current conversation stays expanded, e.g. after a reload restores the selection,
+  // and so does the folded list when that conversation lives in it.
+  const owner = agents.find((a) => [...a.sessions, ...a.others].some((s) => s.id === selectedId))?.id
+  const selectedFolded = agents.some((a) => a.others.some((s) => s.id === selectedId))
   useLayoutEffect(() => {
     if (owner) setOpen((cur) => (cur[owner] ? cur : { ...cur, [owner]: true }))
-  }, [owner, selectedId])
+    if (owner && selectedFolded) setOthersOpen((cur) => (cur[owner] ? cur : { ...cur, [owner]: true }))
+  }, [owner, selectedFolded, selectedId])
+
+  useEffect(() => {
+    writeOpenFolds(othersOpen)
+  }, [othersOpen])
+
+  // A desktop conversation open in the main pane keeps Claude and the desktop fold expanded.
+  useLayoutEffect(() => {
+    if (!desktopSelected) return
+    setOpen((cur) => (cur.claude ? cur : { ...cur, claude: true }))
+    setOthersOpen((cur) => (cur[desktopFoldKey] ? cur : { ...cur, [desktopFoldKey]: true }))
+  }, [desktopSelected])
 
   useEffect(() => {
     if (!menu) return
@@ -135,7 +173,7 @@ export function Roster({
 
   // A session that vanishes while its menu or editor is open must not leave them dangling.
   useEffect(() => {
-    const ids = new Set(agents.flatMap((a) => a.sessions.map((s) => s.id)))
+    const ids = new Set(agents.flatMap((a) => [...a.sessions, ...a.others].map((s) => s.id)))
     setMenu((m) => (m && !ids.has(m.id) ? null : m))
     setEditingId((id) => (id && !ids.has(id) ? null : id))
   }, [agents])
@@ -158,6 +196,124 @@ export function Roster({
   }
 
   const menuStyle: CSSProperties | undefined = menu ? { top: menu.top, left: menu.left } : undefined
+
+  const renderRow = (s: RosterSession) => (
+    <m.div
+      key={s.id}
+      // position only: the parent's height is itself transitioning, and scaling rows would smear text
+      layout="position"
+      initial={{ opacity: 0, x: -8 }}
+      animate={{ opacity: 1, x: 0 }}
+      exit={{ opacity: 0, height: 0 }}
+      transition={{ duration: 0.2, ease: [0.3, 0.8, 0.3, 1] }}
+      className={`sess-wrap${menu?.id === s.id ? ' menu-open' : ''}`}
+    >
+      {editingId === s.id ? (
+        <div className="sess on editing">
+          <InlineName
+            value={s.name}
+            onSave={(next) => onRename(s.id, next)}
+            onDone={() => setEditingId(null)}
+          />
+        </div>
+      ) : (
+        <>
+          <button
+            type="button"
+            className={`sess${s.id === selectedId ? ' on' : ''}`}
+            aria-current={s.id === selectedId ? 'true' : undefined}
+            onClick={() => onSelect(s.id)}
+          >
+            {s.id === selectedId ? (
+              <m.span layoutId="sess-pill" className="sess-pill" transition={{ type: 'spring', stiffness: 520, damping: 40 }} />
+            ) : null}
+            {s.running ? <span className="live" aria-label="进行中" /> : null}
+            <span className="n" title={s.name}>{s.name}</span>
+            {s.unread && s.id !== selectedId ? <span className="unread" aria-label="有新回复" /> : null}
+            <span className="t">{s.time}</span>
+          </button>
+          <button
+            type="button"
+            className="more"
+            aria-label={`${s.name} 的更多操作`}
+            aria-haspopup="menu"
+            aria-expanded={menu?.id === s.id}
+            data-roster-menu
+            data-more={s.id}
+            onClick={(e) => openMenu(s.id, e.currentTarget)}
+          >
+            ⋯
+          </button>
+        </>
+      )}
+    </m.div>
+  )
+
+  const renderDesktop = (fold: DesktopFold) => {
+    const count = fold.groups.reduce((n, g) => n + g.rows.length, 0)
+    if (count === 0 && !fold.error) return null
+    const isOpen = othersOpen[desktopFoldKey] === true
+    return (
+      <div className={`others${isOpen ? ' open' : ''}`}>
+        <button
+          type="button"
+          className="sess others-head"
+          aria-expanded={isOpen}
+          title="这台电脑上 Claude Code（桌面版或命令行）的对话。Trident 已经接着聊的不在这里，在上面的会话里。"
+          onClick={() => {
+            if (!isOpen) fold.onExpand()
+            setOthersOpen((cur) => ({ ...cur, [desktopFoldKey]: !isOpen }))
+          }}
+        >
+          <span className="chev" aria-hidden="true">›</span>
+          <span className="n">桌面版对话</span>
+          <span className="t">{count}</span>
+        </button>
+        <div className="others-list" inert={!isOpen}>
+          <div role="group" aria-label="Claude 桌面版对话">
+            {isOpen && fold.error ? <div className="roster-err" role="alert">{fold.error}</div> : null}
+            {isOpen
+              ? fold.groups.map((g) => {
+                  const all = groupsOpen[g.key] === true
+                  const rows = all ? g.rows : g.rows.slice(0, desktopGroupPreview)
+                  return (
+                    <div key={g.key} role="group" aria-label={g.name}>
+                      <div className="desk-group" title={g.root ?? undefined}>
+                        <span>{g.name}</span>
+                        <span>{g.rows.length}</span>
+                      </div>
+                      {rows.map((r) => (
+                        <button
+                          key={r.nativeId}
+                          type="button"
+                          className={`sess${r.nativeId === fold.selectedId ? ' on' : ''}`}
+                          aria-current={r.nativeId === fold.selectedId ? 'true' : undefined}
+                          title={r.holder ? `${r.title}（${r.holder}）` : r.title}
+                          onClick={() => fold.onSelect(r.nativeId)}
+                        >
+                          {r.holder ? <span className="held" aria-label={r.holder} /> : null}
+                          <span className="n">{r.title}</span>
+                          <span className="t">{relativeTime(fold.now, r.updatedAt)}</span>
+                        </button>
+                      ))}
+                      {g.rows.length > desktopGroupPreview ? (
+                        <button
+                          type="button"
+                          className="sess desk-more"
+                          onClick={() => setGroupsOpen((cur) => ({ ...cur, [g.key]: !all }))}
+                        >
+                          <span className="n">{all ? '收起' : `还有 ${g.rows.length - desktopGroupPreview} 条`}</span>
+                        </button>
+                      ) : null}
+                    </div>
+                  )
+                })
+              : null}
+          </div>
+        </div>
+      </div>
+    )
+  }
 
   return (
     <nav className="roster" aria-label="员工与会话">
@@ -194,57 +350,7 @@ export function Roster({
             <div className="sessions" inert={!isOpen}>
               <div role="group" aria-label={`${a.name} 的会话`}>
                 <AnimatePresence initial={false}>
-                {a.sessions.map((s) => (
-                  <m.div
-                    key={s.id}
-                    // position only: the parent's height is itself transitioning, and scaling rows would smear text
-                    layout="position"
-                    initial={{ opacity: 0, x: -8 }}
-                    animate={{ opacity: 1, x: 0 }}
-                    exit={{ opacity: 0, height: 0 }}
-                    transition={{ duration: 0.2, ease: [0.3, 0.8, 0.3, 1] }}
-                    className={`sess-wrap${menu?.id === s.id ? ' menu-open' : ''}`}
-                  >
-                    {editingId === s.id ? (
-                      <div className="sess on editing">
-                        <InlineName
-                          value={s.name}
-                          onSave={(next) => onRename(s.id, next)}
-                          onDone={() => setEditingId(null)}
-                        />
-                      </div>
-                    ) : (
-                      <>
-                        <button
-                          type="button"
-                          className={`sess${s.id === selectedId ? ' on' : ''}`}
-                          aria-current={s.id === selectedId ? 'true' : undefined}
-                          onClick={() => onSelect(s.id)}
-                        >
-                          {s.id === selectedId ? (
-                            <m.span layoutId="sess-pill" className="sess-pill" transition={{ type: 'spring', stiffness: 520, damping: 40 }} />
-                          ) : null}
-                          {s.running ? <span className="live" aria-label="进行中" /> : null}
-                          <span className="n" title={s.name}>{s.name}</span>
-                          {s.unread && s.id !== selectedId ? <span className="unread" aria-label="有新回复" /> : null}
-                          <span className="t">{s.time}</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="more"
-                          aria-label={`${s.name} 的更多操作`}
-                          aria-haspopup="menu"
-                          aria-expanded={menu?.id === s.id}
-                          data-roster-menu
-                          data-more={s.id}
-                          onClick={(e) => openMenu(s.id, e.currentTarget)}
-                        >
-                          ⋯
-                        </button>
-                      </>
-                    )}
-                  </m.div>
-                ))}
+                {a.sessions.map(renderRow)}
                 </AnimatePresence>
                 <button
                   type="button"
@@ -254,6 +360,31 @@ export function Roster({
                 >
                   <span className="n">{creatingFor === a.id ? '正在新建…' : '＋ 新话题'}</span>
                 </button>
+                {a.others.length > 0 ? (
+                  <div className={`others${othersOpen[a.id] ? ' open' : ''}`}>
+                    <button
+                      type="button"
+                      className="sess others-head"
+                      aria-expanded={othersOpen[a.id] === true}
+                      title="员工之间互相开的会话，以及记录开启人之前的旧会话。你在这里开的会话不会收进来。"
+                      onClick={() => setOthersOpen((cur) => ({ ...cur, [a.id]: !cur[a.id] }))}
+                    >
+                      <span className="chev" aria-hidden="true">›</span>
+                      <span className="n">其他会话</span>
+                      {a.others.some((s) => s.running) ? <span className="live" aria-label="其中有进行中的会话" /> : null}
+                      {a.others.some((s) => s.unread && s.id !== selectedId) ? <span className="unread" aria-label="其中有新回复" /> : null}
+                      <span className="t">{a.others.length}</span>
+                    </button>
+                    <div className="others-list" inert={othersOpen[a.id] !== true}>
+                      <div role="group" aria-label={`${a.name} 的其他会话`}>
+                        <AnimatePresence initial={false}>
+                          {othersOpen[a.id] ? a.others.map(renderRow) : null}
+                        </AnimatePresence>
+                      </div>
+                    </div>
+                  </div>
+                ) : null}
+                {a.id === 'claude' && desktop ? renderDesktop(desktop) : null}
               </div>
             </div>
           </div>

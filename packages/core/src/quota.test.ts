@@ -753,7 +753,8 @@ describe('automatic quota continuation', () => {
         const amended = { ...waiting, brief: `${waiting.brief}\n\n${notes}` }
         const expected = purpose === 'repair' ? repairPrompt(waiting, gate)
           : purpose === 'rework' ? reworkPrompt(waiting, verdict)
-            : purpose === 'revise' ? revisePrompt(waiting, supervisorOrg({ review: false }).project, 'fresh decision context', null)
+            : purpose === 'revise' ? revisePrompt(waiting, supervisorOrg({ review: false }).project, 'fresh decision context', null,
+              { parent: null, includeAssignment: true })
               : resumePrompt(amended, supervisorOrg({ review: false }).project,
                 { subtasks: [], pendingAccepts: [], conflicts: [], allowedActions: [] },
                 { parent: null, leadOrg: { project: fixture.project, file: join(fixture.project, 'trident.org.json'),

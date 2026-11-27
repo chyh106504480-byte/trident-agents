@@ -38,6 +38,32 @@ test('desktop MCP advertises only scoped communication and cannot impersonate an
   } finally { await Promise.all([client.close(), server.close()]) }
 })
 
+test('registered stdio inbox tool forwards the REST pagination header in a second text block', async () => {
+  const messages = [{ id: 'mail-fixture' }]
+  let more = 'true', surface = 'claude'
+  const hub = { request: async (method: string, path: string) => {
+    assert.equal(method, 'GET')
+    assert.equal(path, '/api/desktop/inbox?view=stdio')
+    return { messages, surface, headers: { 'X-Trident-Inbox-More': more } }
+  } } as unknown as HubClient
+  const server = createBridgeServer({ hub, leadTaskId: null, desktop: async () => {} })
+  const client = new Client({ name: 'stdio-page-test', version: '1' })
+  const [left, right] = InMemoryTransport.createLinkedPair()
+  await Promise.all([server.connect(right), client.connect(left)])
+  try {
+    for (surface of ['claude', 'codex', 'antigravity']) {
+      for (more of ['true', 'false']) {
+        const reply = await client.callTool({ name: 'trident_chat_inbox', arguments: {} })
+        assert.ok(!reply.isError)
+        const expected = [{ type: 'text', text: JSON.stringify(messages, null, 2) }]
+        if (more === 'true') expected.push({ type: 'text', text: surface === 'claude'
+          ? '还有更多消息。请在本轮再次读取收件箱，获取下一页。' : '还有更多消息。处理并 ACK 本批后，请再次读取收件箱。' })
+        assert.deepEqual(reply.content, expected)
+      }
+    }
+  } finally { await Promise.all([client.close(), server.close()]) }
+})
+
 const tools = [
   { name: 'trident_chat_inbox', arguments: {} },
   { name: 'trident_chat_ack', arguments: { ids: ['message'] } },
@@ -59,6 +85,7 @@ async function identityFixture(surfaceHint: string) {
   const calls: string[] = []
   const hub = { request: async (method: string, path: string) => {
     calls.push(path)
+    if (path === '/api/desktop/inbox?view=stdio') return { messages: [], surface: endpoint.surface, headers: { 'X-Trident-Inbox-More': 'false' } }
     if (path !== selfPath) return { ok: true }
     assert.equal(method, 'GET')
     return scenario.self()
@@ -97,7 +124,7 @@ async function identityFixture(surfaceHint: string) {
         assert.ok(!reply.isError, tool.name)
         assert.ok(!JSON.stringify(reply.content).includes(testKey))
       }
-      const routes = ['/inbox', '/ack', '/send', '/endpoints', '/rooms', '/messages/message']
+      const routes = ['/inbox?view=stdio', '/ack', '/send', '/endpoints', '/rooms', '/messages/message']
       assert.deepEqual(calls.slice(before), [...(expectDiscovery ? [selfPath] : []), ...routes.map(path => '/api/desktop' + path)])
     },
     close: () => Promise.all([client.close(), server.close()]),

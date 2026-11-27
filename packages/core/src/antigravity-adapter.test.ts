@@ -4,16 +4,19 @@ import { syncBuiltinESMExports } from 'node:module'
 import { homedir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { describe, it, mock } from 'node:test'
-import type { StoredEvent } from '@trident/protocol'
+import { TridentError } from '@trident/protocol'
+import type { OrgSpec, StoredEvent } from '@trident/protocol'
 import { defaultDescriptors, probeAgent, quotaHoldForFailure } from './agents.js'
-import { createAntigravityAdapter } from './antigravity-adapter.js'
+import { ANTIGRAVITY_LOCATION_REMEDY, createAntigravityAdapter } from './antigravity-adapter.js'
 import { createEventBus } from './event-bus.js'
 import { createLogger } from './logger.js'
 import { createHub, stallHint } from './registry.js'
 import { createSessionStore } from './session-store.js'
+import { createTaskStore } from './task-store.js'
+import { createTaskSupervisor } from './task-supervisor.js'
 import { ANTIGRAVITY_LOGIN_REMEDY, antigravityLoginFiles, antigravityLoginHome, createAntigravitySandbox, findAntigravityLogin } from './antigravity-sandbox.js'
 import { groupAlive } from './process-tree.js'
-import { FAKE_PROCESS_START_WAIT_MS, modelOutput, baseModels, baseEfforts, waitUntil, fixture } from './test-support.js'
+import { FAKE_PROCESS_START_WAIT_MS, modelOutput, baseModels, baseEfforts, waitUntil, fixture, fakeWorktrees, taskGate } from './test-support.js'
 
 // The production sandbox refuses other platforms; only fake processes run in this suite.
 describe('Antigravity adapter', { skip: process.platform !== 'darwin' }, () => {
@@ -22,6 +25,7 @@ describe('Antigravity adapter', { skip: process.platform !== 'darwin' }, () => {
     assert.equal(desc.kind, 'antigravity')
     assert.equal(desc.transport, 'antigravity-exec')
     assert.equal(desc.label, 'Antigravity')
+    assert.equal(desc.acceptsImages, false)
     assert.equal(desc.command, 'agy')
     assert.deepEqual(desc.args, [])
     assert.equal(desc.defaultModel, null)
@@ -85,7 +89,7 @@ describe('Antigravity adapter', { skip: process.platform !== 'darwin' }, () => {
       assert.equal(missing.installed, true)
       assert.equal(missing.authenticated, false)
       assert.equal(missing.remedy, ANTIGRAVITY_LOGIN_REMEDY)
-      assert.match(missing.remedy!, /HOME=~\/\.trident\/agy-login agy/)
+      assert.match(missing.remedy!, /AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true HOME=~\/\.trident\/agy-login agy/)
       assert.equal(looks, 2)
       fakes.set(legacyToken!, regular(5))
       assert.equal(findAntigravityLogin(), legacyToken)
@@ -158,27 +162,28 @@ describe('Antigravity adapter', { skip: process.platform !== 'darwin' }, () => {
     }
   })
 
-  it('lists models with the host HOME and only credential-free proxy variables', async () => {
+  it('forces file storage for models and /usage with the host HOME and only credential-free proxies', async () => {
     const f = fixture()
-    const env = { HOME: f.root, HTTP_PROXY: 'http://proxy:80', HTTPS_PROXY: 'http://user:password@proxy:80',
+    const env = { HOME: f.root, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: 'false', GOOGLE_API_KEY: 'fictional', GEMINI_API_KEY: 'fictional',
+      HTTP_PROXY: 'http://proxy:80', HTTPS_PROXY: 'http://user:password@proxy:80',
       ALL_PROXY: 'socks5://proxy:1080', NO_PROXY: 'localhost', http_proxy: 'http://proxy:81',
       https_proxy: 'http://user:password@proxy:81', all_proxy: 'socks5://proxy:1081', no_proxy: '127.0.0.1' }
     const previous = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]))
     Object.assign(process.env, env)
     try {
-      const created = await f.open()
-      assert.deepEqual(created.models, baseModels)
-      const launch = f.rows().find((row) => row.type === 'models')!
-      assert.equal(launch.env.HOME, homedir())
-      assert.equal(launch.env.HOME, f.root)
-      assert.equal(launch.env.PATH, process.env.PATH)
-      for (const [key, value] of Object.entries(env)) {
-        assert.equal(launch.env[key], value.includes('@') ? undefined : value)
+      assert.ok(await f.adapter.readQuotaUsage!())
+      assert.deepEqual(f.adapter.advertisedModels?.(), baseModels)
+      for (const type of ['models', 'usage']) {
+        const launch = f.rows().find((row) => row.type === type)!
+        // macOS may add its own text encoding variable when launching Node.
+        const { __CF_USER_TEXT_ENCODING, ...childEnv } = launch.env
+        assert.deepEqual(childEnv, {
+          PATH: process.env.PATH, HOME: f.root, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: 'true',
+          HTTP_PROXY: env.HTTP_PROXY, ALL_PROXY: env.ALL_PROXY, NO_PROXY: env.NO_PROXY,
+          http_proxy: env.http_proxy, all_proxy: env.all_proxy, no_proxy: env.no_proxy,
+        }, type)
       }
-      // macOS may add its own text encoding variable when launching Node.
-      const keys = Object.keys(launch.env).filter((key) => key !== '__CF_USER_TEXT_ENCODING')
-      const allowed = Object.entries(env).filter(([, value]) => !value.includes('@')).map(([key]) => key)
-      assert.deepEqual(keys.sort(), ['PATH', ...allowed].sort())
+      assert.equal(process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE, 'false')
     } finally {
       for (const [key, value] of Object.entries(previous)) {
         if (value === undefined) delete process.env[key]
@@ -271,6 +276,7 @@ describe('Antigravity adapter', { skip: process.platform !== 'darwin' }, () => {
       assert.equal(f.rows().filter((row) => row.type === 'models').length, 1)
       assert.equal(f.logs.filter((line) => line.includes('Antigravity version:')).length, 1)
       for (const turn of turns) {
+        assert.equal(turn.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE, 'true')
         assert.equal(turn.env.CODEX_HOME, undefined)
         assert.equal(turn.env.GEMINI_API_KEY, undefined)
         assert.equal(Object.keys(turn.env).some((key) => key.startsWith('GOOGLE_')), false)
@@ -288,6 +294,7 @@ describe('Antigravity adapter', { skip: process.platform !== 'darwin' }, () => {
         assert.match(row.config, /enabled = true/)
         assert.match(row.config, /\.ssh.*= "deny"/)
         assert.match(row.config, /\.gemini.*= "deny"/)
+        assert.ok(row.config.includes(`${JSON.stringify(join(homedir(), 'Library', 'Keychains'))} = "deny"`))
       }
     } finally { await f.dispose() }
   })
@@ -431,6 +438,73 @@ custom-xhigh\tCustom (XHigh)
     } finally { await f.dispose() }
   })
 
+  const errorStep = { event: 'step_update', step_update: { conversation_id: 'conversation-123',
+    step_index: 124, state: 'DONE', step_type: 'error_message', duration_seconds: 0 } }
+  const providerMessage = 'Internal error: ' + '详细信息'.repeat(150)
+  const silentLocation = 'FAILED_PRECONDITION: User location is not supported for the API use.'
+  const longSilentLocation = `${'x'.repeat(520)} ${silentLocation}`
+  const silentQuota = `RESOURCE_EXHAUSTED: ${'x'.repeat(520)} Resets in 2h30m.`
+  const silentQuotaWithLocation = `${silentQuota} ${silentLocation}`
+  for (const [name, line, expected, checkQuota] of [
+    ['fails a silent error step with its original event and reaps the agy group', errorStep, JSON.stringify(errorStep)],
+    ['preserves the full message of a silent agy error', { event: 'error', error: { message: providerMessage } }, providerMessage],
+    ['reaps agy when a failed result is never followed by exit', { event: 'result',
+      result: { status: 'ERROR', error: 'Internal error' } }, 'Internal error'],
+    ['explains a silent provider error and reaps the agy group', { event: 'error', error: { message: silentLocation } },
+      `${silentLocation}\n${ANTIGRAVITY_LOCATION_REMEDY}`],
+    ['explains a silent result error while retaining its original message', { event: 'result',
+      result: { status: 'ERROR', error: longSilentLocation } }, `${longSilentLocation}\n${ANTIGRAVITY_LOCATION_REMEDY}`],
+    ['uses the provider reset beyond 500 characters for a silent quota result', { event: 'result',
+      result: { status: 'ERROR', error: silentQuota } }, silentQuota, true],
+    ['keeps the same provider reset for a silent quota result with a location error', { event: 'result',
+      result: { status: 'ERROR', error: silentQuotaWithLocation } }, `${silentQuotaWithLocation}\n${ANTIGRAVITY_LOCATION_REMEDY}`, true],
+    ['disarms the error deadline when agy resumes output', errorStep, null],
+    ['allows a successful result after agy resumes output following a location error',
+      { ...errorStep, step_update: { ...errorStep.step_update, error_message: silentLocation } }, null],
+  ] as const) {
+    it(name, { timeout: 3 * FAKE_PROCESS_START_WAIT_MS }, async () => {
+      const f = fixture()
+      const command = join(f.root, 'agy-error-fixture')
+      // Recovery sends its result well after the error deadline. Only the intervening delta can disarm it.
+      const afterOutput = expected === null
+        ? `/bin/sleep 0.3\nprintf '%s\\n' '{"event":"result","result":{"status":"SUCCESS"}}'`
+        : 'exec /bin/sleep 300'
+      writeFileSync(command, '#!/bin/sh\n"${0%/*}/agy" "$@" || exit $?\n[ "$1" = "-p" ] || exit 0\n' + afterOutput + '\n', { mode: 0o755 })
+      const options = { descriptor: { ...f.descriptor, command },
+        session: f.session, logger: createLogger('agy-test', () => {}), loginFile: f.token, codexCommand: f.codex,
+        errorSilenceMs: 25, probeTimeoutMs: 2 * FAKE_PROCESS_START_WAIT_MS }
+      const adapter = createAntigravityAdapter(options)
+      const guard = new AbortController()
+      let emittedFailure: string | undefined
+      let timeout: ReturnType<typeof setTimeout> | undefined
+      adapter.on(({ event }) => {
+        // Start the outer guard after launch so a slow sandbox probe cannot mask the regression.
+        if (event.kind === 'session.updated' && event.patch.resumeId) timeout = setTimeout(() => guard.abort(), 3_000)
+        if (event.kind === 'error') emittedFailure = event.message
+      })
+      try {
+        const { externalId } = await adapter.createSession({ cwd: f.project })
+        const progress = { event: 'step_update', step_update: { step_type: 'agent_response', text_delta: 'recovered' } }
+        f.setPlan({ lines: expected === null ? [line, progress] : [line] })
+        const turn = adapter.prompt(externalId, [{ type: 'text', text: 'hello' }], guard.signal)
+        if (expected === null) assert.equal((await turn).stopReason, 'end_turn')
+        else await assert.rejects(turn, { code: 'adapter_failed', message: expected })
+        if (checkQuota) {
+          assert.equal(emittedFailure, expected)
+          const now = 1_000
+          const hold = quotaHoldForFailure({ agent: f.descriptor, taskId: 'tsk_silent', message: emittedFailure!, now, localTimeZone: 'UTC' })
+          assert.equal(hold?.source, 'message')
+          assert.equal(hold?.until, now + 150 * 60_000)
+        }
+        assert.equal(groupAlive(f.rows().filter(row => row.type === 'sandbox').at(-1)!.pid), false)
+      } finally {
+        clearTimeout(timeout)
+        await adapter.stop()
+        await f.dispose()
+      }
+    })
+  }
+
   it('fails ERROR results even at exit zero, encodes errors and bounds their length', async () => {
     const f = fixture()
     try {
@@ -559,7 +633,9 @@ custom-xhigh\tCustom (XHigh)
       assert.equal(reviewerConfig.includes(`${JSON.stringify(f.project)} = "write"`), false)
       const cwd = join(f.project, '.trident', 'worktrees', 'tsk_work')
       mkdirSync(cwd, { recursive: true })
-      const sandbox = createAntigravitySandbox({ id: 'ses_task', cwd, access: 'workspace-write', hubTools: true, tags: ['task:tsk_task'] }, { loginFile: f.token, codexCommand: f.codex })
+      const sandbox = createAntigravitySandbox({ id: 'ses_task', cwd, access: 'workspace-write', hubTools: true, tags: ['task:tsk_task'] }, {
+        loginFile: f.token, codexCommand: f.codex, probeTimeoutMs: 2 * FAKE_PROCESS_START_WAIT_MS,
+      })
       const launch = await sandbox.prepare(process.env, f.agy, [])
       assert.equal(launch.env.HOME, join(f.project, '.trident', 'runs', 'tsk_task', 'agy', 'ses_task', 'home'))
       assert.equal(lstatSync(launch.env.HOME!).mode & 0o777, 0o700)
@@ -828,6 +904,371 @@ custom-xhigh\tCustom (XHigh)
       assert.equal(quotaHoldForFailure({ agent: f.descriptor, taskId: 'tsk_hub', message: failed.error!, now: Date.now(), localTimeZone: 'UTC' }), null)
       await hub.closeSession(session.id)
     } finally {
+      await hub.dispose()
+      store.close()
+      for (const key of ['HOME', 'PATH'] as const) {
+        if (previous[key] === undefined) delete process.env[key]
+        else process.env[key] = previous[key]
+      }
+      await f.dispose()
+    }
+  })
+
+  it('rejects image prompts with Chinese not_supported directly and via hub without dropping images to send text', async () => {
+    const f = fixture()
+    const store = createSessionStore({ dataDir: join(f.root, 'image-store') })
+    const hub = createHub({
+      repoRoot: f.project,
+      store,
+      bus: createEventBus(),
+      logger: createLogger('agy-image', () => {}),
+      descriptors: [f.descriptor],
+      healthRefreshMs: 0,
+      stallWarnMs: 0,
+    })
+    try {
+      const { externalId } = await f.open()
+      const png = { mimeType: 'image/png', data: 'AQ==' }
+      const imageBlock = { type: 'image' as const, ...png }
+      const refused = (error: unknown): boolean =>
+        error instanceof TridentError && error.code === 'not_supported' && /Antigravity.*暂不收图/.test(error.message)
+
+      await assert.rejects(f.adapter.prompt(externalId, [imageBlock], AbortSignal.timeout(FAKE_PROCESS_START_WAIT_MS)), refused)
+      await assert.rejects(f.adapter.prompt(externalId, [{ type: 'text', text: 'must not send' }, imageBlock], AbortSignal.timeout(FAKE_PROCESS_START_WAIT_MS)), refused)
+      assert.equal(f.rows().some((row) => row.type === 'sandbox' || row.type === 'turn'), false)
+      assert.equal(f.events.some((event) => event.kind === 'error'), false)
+
+      const session = await hub.createSession('agy', { cwd: f.project, hubTools: false })
+      const before = hub.events(session.id).length
+      await assert.rejects(hub.prompt(session.id, '', { images: [png] }), refused)
+      await assert.rejects(hub.prompt(session.id, 'must not send', { images: [png] }), refused)
+      assert.equal(hub.events(session.id).length, before)
+      assert.equal(f.rows().some((row) => row.type === 'turn'), false)
+
+      const link = { type: 'resource_link' as const, name: 'notes', uri: 'file:///notes.md' }
+      const accepted = await f.adapter.prompt(externalId, [{ type: 'text', text: 'read notes' }, link],
+        AbortSignal.timeout(FAKE_PROCESS_START_WAIT_MS))
+      assert.equal(accepted.stopReason, 'end_turn')
+      assert.equal(f.rows().find((row) => row.type === 'turn')?.argv[1], `read notes\n${JSON.stringify(link)}`)
+    } finally {
+      await hub.dispose()
+      store.close()
+      await f.dispose()
+    }
+  })
+
+  it('explains User location is not supported in Chinese for sessions and tasks across result and diagnostic paths without matching tool output', async () => {
+    const f = fixture()
+    const previous = { HOME: process.env.HOME, PATH: process.env.PATH }
+    const hostLogin = join(f.root, '.gemini', 'antigravity-cli')
+    mkdirSync(hostLogin, { recursive: true })
+    writeFileSync(join(hostLogin, 'antigravity-oauth-token'), 'fictional-login')
+    process.env.HOME = f.root
+    process.env.PATH = `${f.root}${delimiter}${previous.PATH ?? ''}`
+
+    const rawLocationError = 'FAILED_PRECONDITION (code 400): User location is not supported for the API use.'
+    const evictedLocation = `AGY_ERROR: ${JSON.stringify({ short_error: rawLocationError, retryable: false })}`
+    const noisyStderr = `${evictedLocation}\n${Array.from({ length: 21 }, (_, n) => `ordinary-stderr-${n}`).join('\n')}\n`
+    const longStderrLocation = `AGY_ERROR: ${JSON.stringify({ short_error: `${'x'.repeat(4100)} ${rawLocationError}` })}`
+    const claudeDesc = defaultDescriptors(f.root).find((entry) => entry.id === 'claude')!
+    const org: OrgSpec = {
+      version: 1,
+      members: [
+        { agentId: 'claude', role: 'ceo', title: 'CEO', reach: 'external', active: true },
+        { agentId: 'agy', role: 'engineer', title: '代码工程师', reach: 'hub', active: true, reviewedBy: 'agy' },
+      ],
+      project: {
+        defaultAssignee: 'agy',
+        review: false,
+        limits: { maxRepairs: 2, maxReviewRounds: 2, turnTimeoutMs: FAKE_PROCESS_START_WAIT_MS * 2, stallMs: FAKE_PROCESS_START_WAIT_MS },
+        setup: [],
+        preamble: [],
+        checklist: [],
+        gate: { protectedFiles: [], include: [], rules: [], commands: [] },
+      },
+    }
+    writeFileSync(join(f.project, 'trident.org.json'), JSON.stringify(org))
+
+    const store = createSessionStore({ dataDir: join(f.root, 'location-sessions') })
+    const taskStore = createTaskStore({ dataDir: join(f.root, 'location-tasks') })
+    const bus = createEventBus()
+    const worktrees = fakeWorktrees(f.project)
+    const hub = createHub({
+      repoRoot: f.project,
+      store,
+      bus,
+      logger: createLogger('agy-location-hub', () => {}),
+      descriptors: [claudeDesc, f.descriptor],
+      healthRefreshMs: 0,
+      stallWarnMs: 0,
+    })
+    let onGate: (() => void) | null = null
+    const supervisor = createTaskSupervisor({
+      hub,
+      tasks: taskStore,
+      worktrees: worktrees.manager,
+      bus,
+      logger: createLogger('agy-location-supervisor', () => {}),
+      quiescence: async () => true,
+      gate: async (options) => {
+        onGate?.()
+        return taskGate({ passed: true, changedFiles: [...options.changedFiles] })
+      },
+    })
+    supervisor.start()
+
+    const waitOpts = { timeoutMs: FAKE_PROCESS_START_WAIT_MS * 2 }
+    const fixedStderrLocation = 'User location is not supported for the API use.'
+    const assertLocationExplained = (message: string | null | undefined, expectedPiece: string): void => {
+      assert.ok(message, 'expected non-empty error message')
+      assert.ok(message.includes(ANTIGRAVITY_LOCATION_REMEDY), message)
+      assert.match(message, /Google 判定.*网络出口.*地区不支持.*API.*代理节点.*Antigravity.*节点.*重试/u)
+      assert.ok(message.includes(expectedPiece), message)
+    }
+
+    try {
+      const session = await hub.createSession('agy', { cwd: f.project, hubTools: false })
+
+      // 1. Session path: structured result.error (string and provider-field object) keeps exact 500-char prefix + Chinese advice.
+      for (const errorValue of [rawLocationError, { code: 400, status: 'FAILED_PRECONDITION', message: rawLocationError }]) {
+        const since = hub.events(session.id).at(-1)!.seq
+        f.setPlan({ lines: [{ event: 'result', result: { status: 'ERROR', error: errorValue } }] })
+        const failed = await hub.promptAndWait(session.id, 'check location', waitOpts)
+        const expectedPrefix = (typeof errorValue === 'string' ? errorValue : JSON.stringify(errorValue)).slice(0, 500)
+        assert.equal(failed.stopReason, 'error')
+        assert.equal(failed.error, `${expectedPrefix}\n${ANTIGRAVITY_LOCATION_REMEDY}`)
+        assertLocationExplained(failed.error, rawLocationError)
+        assert.equal(quotaHoldForFailure({ agent: f.descriptor, taskId: 'tsk_loc', message: failed.error!, now: Date.now(), localTimeZone: 'UTC' }), null)
+        assert.equal(hub.session(session.id).error, failed.error)
+        const errors = hub.events(session.id, since).filter((event) => event.kind === 'error')
+        assert.equal(errors.length, 1)
+        assert.equal(errors[0]!.message, failed.error)
+      }
+
+      // 2. Session path: verified stderr diagnostics (including AGY_ERROR mixing quota/reset tokens) keep raw stderr in warn log only.
+      for (const [lines, exitCode, stderr, expectedPrefix, logSnippet] of [
+        [
+          [],
+          3,
+          `AGY_ERROR: ${JSON.stringify({ short_error: rawLocationError, status: 'FAILED_PRECONDITION', error_code: 400, retryable: false })}\n`,
+          fixedStderrLocation,
+          rawLocationError,
+        ],
+        [
+          [],
+          3,
+          `AGY_ERROR: ${JSON.stringify({ short_error: `RESOURCE_EXHAUSTED: Resets in 5m. ${rawLocationError}`, status: 'RESOURCE_EXHAUSTED', error_code: 429, retryable: true })}\n`,
+          fixedStderrLocation,
+          'RESOURCE_EXHAUSTED: Resets in 5m.',
+        ],
+        [[], 3, noisyStderr, fixedStderrLocation, evictedLocation],
+        [[], 3, `${longStderrLocation}\n`, fixedStderrLocation, longStderrLocation],
+        [
+          [],
+          1,
+          `Error: Eligibility check failed: ${rawLocationError}\n`,
+          fixedStderrLocation,
+          `Error: Eligibility check failed: ${rawLocationError}`,
+        ],
+        [
+          [{ event: 'result', result: { status: 'ERROR', error: 'request failed' } }],
+          3,
+          `AGY_ERROR: ${JSON.stringify({ short_error: rawLocationError, status: 'FAILED_PRECONDITION', error_code: 400, retryable: false })}\n`,
+          'request failed',
+          rawLocationError,
+        ],
+      ] as const) {
+        const since = hub.events(session.id).at(-1)!.seq
+        f.setPlan({ lines, exitCode, stderr })
+        const failed = await hub.promptAndWait(session.id, 'check stderr diagnostic', waitOpts)
+        assert.equal(failed.stopReason, 'error')
+        assert.equal(failed.error, `${expectedPrefix}\n${ANTIGRAVITY_LOCATION_REMEDY}`)
+        assertLocationExplained(failed.error, expectedPrefix)
+        assert.equal(quotaHoldForFailure({ agent: f.descriptor, taskId: 'tsk_loc', message: failed.error!, now: Date.now(), localTimeZone: 'UTC' }), null)
+        assert.equal(hub.session(session.id).error, failed.error)
+        const events = hub.events(session.id, since)
+        assert.ok(events.some((event) => event.kind === 'log' && event.level === 'warn' && event.text.includes(logSnippet)))
+        const errors = events.filter((event) => event.kind === 'error')
+        assert.equal(errors.length, 1)
+        assert.equal(errors[0]!.message, failed.error)
+      }
+
+      // 3. Tool output and non-failure Print mode / non-provider fields must never be treated as a provider location failure.
+      const toolStep = {
+        event: 'step_update',
+        step_update: {
+          conversation_id: 'conversation-123',
+          step_index: 1,
+          step_type: 'tool',
+          state: 'ERROR',
+          tool_name: 'run_command',
+          tool_info: { output: rawLocationError },
+        },
+      }
+      f.setPlan({
+        lines: [
+          toolStep,
+          { event: 'result', result: { status: 'SUCCESS', usage: { total_tokens: 4 }, denied_actions: [] } },
+        ],
+      })
+      const succeeded = await hub.promptAndWait(session.id, 'tool output on success', waitOpts)
+      assert.equal(succeeded.stopReason, 'end_turn')
+
+      f.setPlan({ lines: [toolStep], exitCode: 1, stderr: 'process crashed\n' })
+      const crashedAfterTool = await hub.promptAndWait(session.id, 'tool output before crash', waitOpts)
+      assert.equal(crashedAfterTool.stopReason, 'error')
+      assert.equal(crashedAfterTool.error, 'Antigravity 进程未成功完成，详情见进程错误记录。')
+
+      f.setPlan({ lines: [{ event: 'result', result: { status: 'ERROR', error: { tool_output: rawLocationError } } }] })
+      const nonProviderObject = await hub.promptAndWait(session.id, 'non-provider object field', waitOpts)
+      assert.equal(nonProviderObject.stopReason, 'error')
+      assert.equal(nonProviderObject.error?.includes(ANTIGRAVITY_LOCATION_REMEDY), false)
+
+      for (const stderrQuote of [
+        `Print mode: tool output: ${rawLocationError}\n`,
+        `tool output: ${rawLocationError}\n`,
+        `${rawLocationError} from a tool\n`,
+        `${fixedStderrLocation}\n`,
+        `AGY_ERROR: ${JSON.stringify({ tool_output: rawLocationError })}\n`,
+      ]) {
+        const sinceToolStderr = hub.events(session.id).at(-1)!.seq
+        f.setPlan({ lines: [], exitCode: 1, stderr: stderrQuote })
+        const toolStderrFailed = await hub.promptAndWait(session.id, 'tool output on stderr', waitOpts)
+        assert.equal(toolStderrFailed.stopReason, 'error')
+        assert.equal(toolStderrFailed.error, 'Antigravity 进程未成功完成，详情见进程错误记录。')
+        assert.ok(hub.events(session.id, sinceToolStderr).some((event) =>
+          event.kind === 'log' && event.text.includes(stderrQuote.trim())))
+      }
+
+      // The final error can be generic even when an earlier provider event explains the failure.
+      const terminalError = { event: 'result', result: { status: 'ERROR', error: 'request failed' } }
+      const streamLocationError = { event: 'error', error: { message: rawLocationError } }
+      const streamLocationStep = { ...errorStep, step_update: { ...errorStep.step_update, error_message: rawLocationError } }
+      const explainedTerminalError = `request failed\n${ANTIGRAVITY_LOCATION_REMEDY}`
+      for (const diagnostic of [streamLocationError, streamLocationStep]) {
+        const since = hub.events(session.id).at(-1)!.seq
+        f.setPlan({ lines: [diagnostic, terminalError] })
+        const failed = await hub.promptAndWait(session.id, 'check earlier provider diagnostic', waitOpts)
+        assert.equal(failed.stopReason, 'error')
+        assert.equal(failed.error, explainedTerminalError)
+        assert.ok(hub.events(session.id, since).some((event) =>
+          event.kind === 'log' && event.level === 'warn' && event.text === rawLocationError))
+      }
+
+      // 4. The worker consumes the same terminal error with the earlier stdout diagnostic.
+      f.setPlan({ lines: [streamLocationError, terminalError] })
+      const workerTask = await supervisor.assign({
+        project: f.project,
+        title: '执行者地区限制回归',
+        brief: '验证任务消费地区报错',
+        files: ['src/task.ts'],
+        assignee: 'agy',
+        review: false,
+      }, 'claude')
+      const settledWorker = await supervisor.wait(workerTask.id, waitOpts)
+      assert.equal(settledWorker.timedOut, false)
+      assert.equal(settledWorker.task.status, 'needs_attention')
+      assert.equal(settledWorker.task.attention?.reason, 'agent_error')
+      assertLocationExplained(settledWorker.task.attention?.message, 'request failed')
+      assert.equal(settledWorker.task.attempt, 1)
+      assert.equal(settledWorker.task.usage.turns, 1)
+      const implementStep = settledWorker.task.steps.find((step) => step.kind === 'implement')!
+      assert.equal(implementStep.status, 'failed')
+      assert.equal(implementStep.error, explainedTerminalError)
+      assertLocationExplained(implementStep.summary, 'request failed')
+      assert.deepEqual(supervisor.quotaHolds(), [])
+
+      // 5. Task consumption path: reviewer failure via AGY_ERROR stderr diagnostic shows Chinese advice + fixed phrase and logs raw stderr.
+      f.setPlan({})
+      onGate = () => {
+        f.setPlan({
+          lines: [],
+          exitCode: 3,
+          stderr: noisyStderr,
+        })
+      }
+      const reviewTask = await supervisor.assign({
+        project: f.project,
+        title: '审查者地区限制回归',
+        brief: '验证审查步骤消费诊断通路地区报错',
+        files: ['src/task.ts'],
+        assignee: 'agy',
+        review: true,
+      }, 'claude')
+      const settledReview = await supervisor.wait(reviewTask.id, waitOpts)
+      assert.equal(settledReview.timedOut, false)
+      assert.equal(settledReview.task.status, 'needs_attention')
+      assert.equal(settledReview.task.attention?.reason, 'agent_error')
+      assertLocationExplained(settledReview.task.attention?.message, fixedStderrLocation)
+      const reviewStep = settledReview.task.steps.find((step) => step.kind === 'review')!
+      assert.equal(reviewStep.status, 'failed')
+      assertLocationExplained(reviewStep.error, fixedStderrLocation)
+      assertLocationExplained(reviewStep.summary, fixedStderrLocation)
+      assert.ok(hub.events(reviewStep.sessionId!).some((event) =>
+        event.kind === 'log' && event.level === 'warn' && event.text === evictedLocation))
+      const ordinaryTail = hub.events(reviewStep.sessionId!).find((event) =>
+        event.kind === 'log' && event.level === 'warn' && event.text.includes('ordinary-stderr-20'))
+      assert.ok(ordinaryTail?.kind === 'log')
+      assert.equal(ordinaryTail.text.split('\n').length, 21) // Header plus 20 lines.
+      assert.ok(ordinaryTail.text.includes('\nordinary-stderr-1\n'))
+      assert.ok(!ordinaryTail.text.includes(evictedLocation))
+      assert.equal(settledReview.task.usage.turns, 2)
+      assert.deepEqual(supervisor.quotaHolds(), [])
+
+      // 6. Quota hold parity: compare identical base inputs with vs without location attachment (including conflicting stderr Resets in).
+      onGate = null
+      for (const [baseError, withLocationError, stderr] of [
+        [
+          'Individual quota reached. Resets in 2h30m.',
+          'Individual quota reached. Resets in 2h30m.',
+          `AGY_ERROR: ${JSON.stringify({ short_error: `RESOURCE_EXHAUSTED: Resets in 5m. ${rawLocationError}`, retryable: true })}\n`,
+        ],
+        [
+          `RESOURCE_EXHAUSTED: ${'x'.repeat(520)}`,
+          `RESOURCE_EXHAUSTED: ${'x'.repeat(520)} ${rawLocationError}`,
+          '',
+        ],
+      ] as const) {
+        f.setPlan({ lines: [{ event: 'result', result: { status: 'ERROR', error: baseError } }] })
+        const plainTurn = await hub.promptAndWait(session.id, 'plain quota', waitOpts)
+        const since = hub.events(session.id).at(-1)!.seq
+        f.setPlan({ lines: [{ event: 'result', result: { status: 'ERROR', error: withLocationError } }], ...(stderr ? { exitCode: 3, stderr } : {}) })
+        const locationTurn = await hub.promptAndWait(session.id, 'quota with location', waitOpts)
+        assertLocationExplained(locationTurn.error, baseError.slice(0, 500))
+        assert.equal(locationTurn.error, `${baseError.slice(0, 500)}\n${ANTIGRAVITY_LOCATION_REMEDY}`)
+        if (!stderr) assert.ok(hub.events(session.id, since).some((event) =>
+          event.kind === 'log' && event.level === 'warn' && event.text === withLocationError))
+        assert.deepEqual(
+          quotaHoldForFailure({ agent: f.descriptor, taskId: 'tsk_cmp', message: locationTurn.error!, now: 1_000, localTimeZone: 'UTC' }),
+          quotaHoldForFailure({ agent: f.descriptor, taskId: 'tsk_cmp', message: plainTurn.error!, now: 1_000, localTimeZone: 'UTC' }),
+        )
+      }
+
+      const mixedQuotaAndLocation = `RESOURCE_EXHAUSTED: ${'x'.repeat(520)} ${rawLocationError}`
+      f.setPlan({ lines: [{ event: 'result', result: { status: 'ERROR', error: mixedQuotaAndLocation } }] })
+      const mixedTask = await supervisor.assign({
+        project: f.project,
+        title: '混合配额与地区错误回归',
+        brief: '验证前 500 字含配额标记时仍走配额等待',
+        files: ['src/task.ts'],
+        assignee: 'agy',
+        review: false,
+      }, 'claude')
+      const deadline = Date.now() + waitOpts.timeoutMs
+      while (supervisor.get(mixedTask.id).status !== 'quota_wait') {
+        assert.ok(Date.now() < deadline, `expected quota_wait, got ${supervisor.get(mixedTask.id).status}`)
+        await new Promise((done) => setTimeout(done, 20))
+      }
+      assert.equal(supervisor.get(mixedTask.id).status, 'quota_wait')
+      assert.equal(supervisor.quotaHolds('agy').length, 1)
+      assert.equal(supervisor.quotaHolds('agy')[0]!.reason, mixedQuotaAndLocation.slice(0, 500))
+      await supervisor.decide(mixedTask.id, { action: 'cancel' }, 'claude')
+
+      await hub.closeSession(session.id)
+    } finally {
+      await supervisor.dispose()
+      await worktrees.manager.dispose()
+      taskStore.close()
       await hub.dispose()
       store.close()
       for (const key of ['HOME', 'PATH'] as const) {

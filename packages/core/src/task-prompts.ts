@@ -232,27 +232,28 @@ export function reworkPrompt(task: TaskRecord, verdict: ReviewVerdict, context?:
   ], context).join('\n\n')
 }
 
-/** Restarts or continues a worker turn after a decision; a new session also gets the whole worker prompt. */
-export function revisePrompt(task: TaskRecord, settings: ProjectTaskSettings, note: string | null, diff: string | null, context?: TaskPromptContext): string {
+/** Restores the assignment when the worker cannot continue from a completed implementation. */
+export function revisePrompt(
+  task: TaskRecord, settings: ProjectTaskSettings, note: string | null, diff: string | null,
+  context?: TaskPromptContext & { includeAssignment?: boolean; previousFailure?: string },
+): string {
   const trimmedNote = note?.trim() ?? ''
-  const instruction = trimmedNote.length > 0
-    ? `任务的负责人追加了要求：${trimmedNote}`
-    : task.attention === null
-      ? '上一次执行没有完成，请接着把任务做完。'
-      : `上一次执行被中断了（原因见下），请接着把任务做完。\n原因（${ATTENTION_REASON_LABELS[task.attention.reason]}）：\n${quoteBlock(task.attention.message)}`
+  const fullAssignment = diff !== null || context?.includeAssignment
+  const reason = task.attention !== null
+    ? `原因（${ATTENTION_REASON_LABELS[task.attention.reason]}）：\n${quoteBlock(task.attention.message)}`
+    : context?.previousFailure ? `原因：\n${quoteBlock(context.previousFailure)}` : ''
+  const retry = reason ? `上一次执行被中断了（原因见下），请接着把任务做完。\n${reason}` : '上一次执行没有完成，请接着把任务做完。'
   const rebuild = context?.rebase === undefined ? [] : [
     `工作区已在最新主干上重建，补丁已经重新应用。\n旧底座：${context.rebase.oldBaseRef}\n新底座：${context.rebase.newBaseRef}\n请重读相关文件，以当前工作区为准，不要依赖记忆中的文件内容。`,
   ]
-  // The same session still holds the rules and the brief; only a new one has to be told everything again.
-  if (diff === null) return [...contextual([...rebuild, instruction], context), WORKER_REPORT_FORMAT].join('\n\n')
-  return [
-    ...contextual(workerSections(task, settings), context),
-    ...leadGuidance(task, context),
+  return contextual([
+    ...(fullAssignment ? [...workerSections(task, settings), ...leadGuidance(task, context)] : []),
     ...rebuild,
-    instruction,
-    untrusted('目前已经做了的改动（待核对，不要重新应用）', diff, 'diff'),
+    ...(trimmedNote === '' || (fullAssignment && reason) ? [retry] : []),
+    ...(trimmedNote ? [`任务的负责人追加了要求：${trimmedNote}`] : []),
+    ...(diff === null ? [] : [untrusted('目前已经做了的改动（待核对，不要重新应用）', diff, 'diff')]),
     WORKER_REPORT_FORMAT,
-  ].join('\n\n')
+  ], context).join('\n\n')
 }
 
 const reportForReview = (report: WorkerReport | null): string => {
