@@ -53,7 +53,7 @@ import {
 
 describe('Gemini foundation', () => {
   it('declares sandboxed ACP sessions without inventing a default model', () => {
-    const desc = defaultDescriptors('/tmp').find((item) => item.id === 'gemini')!
+    const desc = defaultDescriptors('/tmp', { TRIDENT_GEMINI_API: '1' }).find((item) => item.id === 'gemini')!
     assert.equal(desc.kind, 'gemini')
     assert.equal(desc.label, 'Gemini')
     assert.equal(desc.transport, 'acp')
@@ -73,7 +73,7 @@ describe('Gemini foundation', () => {
     symlinkSync('/bin/echo', join(dir, 'gemini'))
     const priorPath = process.env.PATH
     process.env.PATH = `${dir}${delimiter}${priorPath ?? ''}`
-    const desc = { ...defaultDescriptors('/tmp').find((item) => item.id === 'gemini')!,
+    const desc = { ...defaultDescriptors('/tmp', { TRIDENT_GEMINI_API: '1' }).find((item) => item.id === 'gemini')!,
       command: '/never-start-gemini', envFromFile: { GEMINI_API_KEY: file } }
     const { hub } = createTestHub([desc])
     try {
@@ -127,7 +127,7 @@ describe('Gemini foundation', () => {
     tempDirs.push(dir)
     const file = join(dir, 'key')
     writeFileSync(file, 'fictional-secret', { mode: 0o600 })
-    const desc = { ...defaultDescriptors('/tmp').find((item) => item.id === 'gemini')!,
+    const desc = { ...defaultDescriptors('/tmp', { TRIDENT_GEMINI_API: '1' }).find((item) => item.id === 'gemini')!,
       envFromFile: { GEMINI_API_KEY: file } }
     const previous = { ...process.env }
     try {
@@ -153,7 +153,7 @@ describe('Gemini foundation', () => {
   it('rejects unsafe create and stored-session recovery before spawning', async () => {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), 'trident-gemini-options-')))
     const marker = join(dir, 'spawned')
-    const desc = { ...defaultDescriptors('/tmp').find((item) => item.id === 'gemini')!,
+    const desc = { ...defaultDescriptors('/tmp', { TRIDENT_GEMINI_API: '1' }).find((item) => item.id === 'gemini')!,
       command: process.execPath, args: ['-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, '')`],
       envFromFile: { GEMINI_API_KEY: join(dir, 'key') } }
     writeFileSync(join(dir, 'key'), 'fake-key', { mode: 0o600 })

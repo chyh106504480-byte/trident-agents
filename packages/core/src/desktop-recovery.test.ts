@@ -3,9 +3,31 @@ import childProcess from 'node:child_process'
 import { syncBuiltinESMExports } from 'node:module'
 import fs, { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { test } from 'node:test'
+import { resolveRecoveryPython } from './desktop-recovery.js'
 const extension = import.meta.url.endsWith('.ts') ? 'ts' : 'js'
+
+test('recovery Python honors overrides and selects the first executable regular file', { timeout: 5000 }, t => {
+  const root = mkdtempSync(join(tmpdir(), 'trident-recovery-python-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const first = join(root, 'first'), second = join(root, 'second')
+  const candidates = [first, second]
+  assert.equal(resolveRecoveryPython(undefined, candidates), join(homedir(), '.local/bin/python3'))
+
+  writeFileSync(second, '', { mode: 0o700 })
+  assert.equal(resolveRecoveryPython(first, candidates), first, 'an explicit missing path still takes precedence')
+  assert.equal(resolveRecoveryPython(undefined, candidates), second, 'a missing first candidate is skipped')
+
+  writeFileSync(first, '', { mode: 0o600 })
+  assert.equal(resolveRecoveryPython(undefined, candidates), second, 'a regular file without execute permission is skipped')
+  rmSync(first)
+  mkdirSync(first, { mode: 0o700 })
+  assert.equal(resolveRecoveryPython(undefined, candidates), second, 'a searchable directory is skipped')
+  rmSync(first, { recursive: true })
+  fs.symlinkSync(second, first)
+  assert.equal(resolveRecoveryPython(undefined, candidates), first, 'a link to an executable keeps its preference')
+})
 
 test('Claude recovery is scoped, durable, bounded, and never forwards peer text to its maintainer', async () => {
   const { createDesktopStore } = await import(`./desktop-messaging.${extension}`)

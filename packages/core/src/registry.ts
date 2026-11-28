@@ -30,7 +30,7 @@ import type {
 import { assertSessionScope } from './adapter.js'
 import type { AgentAdapter } from './adapter.js'
 import { assertGeminiSessionOptions, createAcpAdapter } from './acp-adapter.js'
-import { defaultDescriptors, explainAuthFailure, isAuthFailure } from './agents.js'
+import { defaultDescriptors, disabledAgentRemedy, explainAuthFailure, isAuthFailure } from './agents.js'
 import { createAntigravityAdapter } from './antigravity-adapter.js'
 import { createCodexAdapter } from './codex-adapter.js'
 import {
@@ -363,6 +363,7 @@ export function createHub(opts: HubOptions): Hub {
     lastEvent: TridentEvent | null
     notices: number
   }>()
+  const preparingPrompts = new Map<string, AbortController>()
   const currentPromptIds = new Map<string, string>()
 
   const publishTransient = (event: TridentEvent): StoredEvent => {
@@ -763,7 +764,7 @@ export function createHub(opts: HubOptions): Hub {
   const adapter = (agentId: AgentId): AgentAdapter => {
     const selected = adapters.get(agentId)
     if (!selected) {
-      throw new TridentError('agent_unavailable', `Agent unavailable: ${agentId}`)
+      throw new TridentError('agent_unavailable', disabledAgentRemedy(agentId) ?? `Agent unavailable: ${agentId}`)
     }
     return selected
   }
@@ -1057,8 +1058,11 @@ export function createHub(opts: HubOptions): Hub {
    * before the directory rule existed can name a folder it refuses, and resuming
    * it would put an agent that edits without asking straight back there.
    */
-  const ensureUsable = async (record: SessionRecord): Promise<void> => {
+  const ensureUsable = async (record: SessionRecord, signal?: AbortSignal): Promise<void> => {
+    // Surface the opt-in remedy even if the old working directory has disappeared.
+    adapter(record.agentId)
     await checkSessionDirectory(record)
+    signal?.throwIfAborted()
     await ensureLive(record)
   }
 
@@ -1122,11 +1126,20 @@ export function createHub(opts: HubOptions): Hub {
     return content
   }
 
+  const sessionBusy = (id: string) => new TridentError('session_busy', `Session is busy: ${id}`)
+
+  const cancelPreparingPrompt = (id: string): void => {
+    preparingPrompts.get(id)?.abort(new TridentError('cancelled', '这一轮在开始前已取消。'))
+    preparingPrompts.delete(id)
+  }
+
   const startTurn = async (
     record: SessionRecord, text: string, promptOpts?: { from?: MessageFrom; images?: ImageInput[] }, onAccepted?: () => void,
+    signal?: AbortSignal,
   ): Promise<{ promptId: string }> => {
     const sessionId = record.id
-    if (record.status === 'running') throw new TridentError('session_busy', `Session is busy: ${sessionId}`)
+    signal?.throwIfAborted()
+    if (record.status === 'running') throw sessionBusy(sessionId)
     const content = promptContent(text, promptOpts?.images, adapter(record.agentId).descriptor)
     const agentAdapter = sessionAdapter(record)
     const externalId = externalIdFor(record)
@@ -1146,10 +1159,11 @@ export function createHub(opts: HubOptions): Hub {
     // Before anything is written: a session whose directory is refused, or that
     // cannot be resumed, should fail here, not after its message has already
     // been appended to the transcript.
-    await ensureUsable(record)
+    await ensureUsable(record, signal)
     if (shared) {
       try {
         await checkClaudeHolders(externalId, true)
+        signal?.throwIfAborted()
         assertAccepting('a new turn')
       } catch (error) {
         await releaseClaude(record).catch((releaseError: unknown) => {
@@ -1158,6 +1172,7 @@ export function createHub(opts: HubOptions): Hub {
         throw error
       }
     }
+    signal?.throwIfAborted()
     const promptId = newPromptId()
 
     const defaultTitle = pendingDefaultTitles.get(sessionId)
@@ -1249,7 +1264,17 @@ export function createHub(opts: HubOptions): Hub {
 
   const prompt: Hub['prompt'] = async (sessionId, text, promptOpts) => {
     assertAccepting('a new turn')
-    return withSessionAdmission(sessionId, () => startTurn(session(sessionId), text, promptOpts))
+    if (preparingPrompts.has(sessionId)) throw sessionBusy(sessionId)
+    // Claim direct sends before even the Claude admission queue can yield.
+    const preparation = new AbortController()
+    preparingPrompts.set(sessionId, preparation)
+    try {
+      return await withSessionAdmission(sessionId, () =>
+        startTurn(session(sessionId), text, promptOpts, undefined, preparation.signal))
+    } finally {
+      // A cancelled preparation can unwind after its replacement has claimed the session.
+      if (preparingPrompts.get(sessionId) === preparation) preparingPrompts.delete(sessionId)
+    }
   }
 
   const editableParkedSession = (id: string): SessionRecord => {
@@ -1595,6 +1620,8 @@ export function createHub(opts: HubOptions): Hub {
 
   const closeSession = async (sessionId: string): Promise<void> => {
     const record = session(sessionId)
+    // Claude closes already follow the native queue, which may contain a later prompt.
+    if (record.agentId !== claudeAgent?.id) cancelPreparingPrompt(sessionId)
     stalledTurns.delete(sessionId)
     currentPromptIds.delete(sessionId)
     try {
@@ -1732,8 +1759,8 @@ export function createHub(opts: HubOptions): Hub {
     async createSession(agentId, createOpts, signal) {
       throwIfSessionCreateCancelled(signal)
       assertAccepting('a new session')
-      assertSessionScope(createOpts)
       const descriptor = adapter(agentId).descriptor
+      assertSessionScope(createOpts)
       assertGeminiSessionOptions(descriptor, createOpts, supportsGeminiSandbox(descriptor))
       const tags = withoutSharedTag(createOpts.tags ?? [])
       const id = newSessionId()
@@ -1872,8 +1899,13 @@ export function createHub(opts: HubOptions): Hub {
     },
     async cancel(sessionId) {
       const record = session(sessionId)
+      const cancelledPromptId = currentPromptIds.get(sessionId)
+      cancelPreparingPrompt(sessionId)
       // A session from before the restart has nothing running in this process.
       if (isLive(record) && record.status !== 'closed') await sessionAdapter(record).cancel(externalIdFor(record))
+      // A replacement can start while the adapter acknowledges cancellation.
+      const currentPromptId = currentPromptIds.get(sessionId)
+      if (currentPromptId !== undefined && currentPromptId !== cancelledPromptId) return
       if (opts.store.getSession(sessionId)?.status !== 'closed') {
         publishSessionUpdate(sessionId, { status: 'idle' })
       }

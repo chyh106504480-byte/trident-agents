@@ -6,6 +6,9 @@ import type { AgentId, QuotaHold, TaskActor, TaskDetail, TaskRecord, TaskStatus,
 import { normalizeQuotaModel } from './agents.js'
 import type { WorktreeInfo, WorktreeSnapshot } from './worktree.js'
 
+// The session and task connections both write to trident.db.
+const BUSY_TIMEOUT_MS = 5000
+
 /** Filters for listing tasks. */
 export type TaskListFilter = {
   project?: string
@@ -172,6 +175,7 @@ export function createTaskStore(opts: { dataDir: string }): TaskStore {
   mkdirSync(opts.dataDir, { recursive: true })
   const database = new DatabaseSync(join(opts.dataDir, 'trident.db'))
   database.exec('PRAGMA journal_mode = WAL')
+  database.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`)
   database.exec(`
     CREATE TABLE IF NOT EXISTS quota_holds (agent_id TEXT PRIMARY KEY, record TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS quota_hold_history (agent_id TEXT PRIMARY KEY, record TEXT NOT NULL);

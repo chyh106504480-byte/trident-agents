@@ -166,7 +166,7 @@ export function createBridgeServer({ hub, leadTaskId, desktop }: BridgeOptions):
   )
   if (desktop) { registerDesktopTools(server, hub, desktop); return server }
 
-  const agentId = z.string().describe('Agent id: claude | codex | agy')
+  const agentId = z.string().describe('Agent id: claude | codex | agy. Google Gemini models run through agy (for example model gemini-4-neon); there is no separate gemini agent by default.')
   const sessionId = z.string().describe('Trident session id, e.g. ses_1a2b3c4d5e6f')
   const projectRoot = z.string().describe('Absolute path of the project root — the folder that holds trident.org.json.')
   const taskId = z.string()

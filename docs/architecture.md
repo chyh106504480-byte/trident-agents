@@ -3,9 +3,8 @@
 Trident is a **local control plane** that connects multiple coding-agent runtimes,
 normalises their event streams into one vocabulary, shows them in one web UI, and
 organises them as a team in which no member can direct one ranked above it (§6). The org
-chart holds Claude Code (CEO), Codex (director) and Antigravity (`agy`, engineer). The
-`dsh` (DeepSeek), `glm` and `gemini` adapters stay registered, but hold no seat, so no task
-can be assigned to them.
+chart holds Claude Code (CEO), Codex (director) and Antigravity (`agy`, engineer).
+The `dsh` (DeepSeek) adapter stays registered but holds no seat, so no task can be assigned to it. The `glm` and `gemini` adapters bill a per-token API key and are off by default (§2.3b); even when an owner turns them on they hold no seat.
 
 ```
   Claude Code (CEO)                        browser · @trident/desktop
@@ -628,6 +627,17 @@ and it uses the network). Remedies: install — `安装 Antigravity CLI（agy）
 and gives `mkdir -p -m 700 ~/.trident/agy-login && AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true HOME=~/.trident/agy-login agy`. `Eligibility check failed` is reported as an ordinary
 `agent_error`, never as a quota signal.
 
+### 2.3b API-key adapters are opt-in
+
+`glm` and `gemini` bill a per-token API key (`~/.trident/glm.key`, `~/.trident/gemini.key`). Google's models on the owner's subscription run through `agy` (§2.3a) instead. `defaultDescriptors(repoRoot, env = process.env)` therefore includes `glm` only when `env.TRIDENT_GLM === '1'`, and `gemini` only when `env.TRIDENT_GEMINI_API === '1'`.
+
+A descriptor that is not included is not registered at all:
+- `GET /api/agents` and `GET /api/health` do not list it.
+- The hub probes and refreshes nothing for it.
+- Creating a session for it fails with `agent_unavailable`. So do prompting, resuming, or changing the model of a stored session that belongs to it. The error carries a Chinese remedy that names the variable; for `gemini` it also says to use `agy` for Google models.
+
+Stored sessions and transcripts of such agents stay listed and readable, and the hub starts normally with them in the store.
+
 ### 2.4 `SessionStore`
 
 `node:sqlite` (built into Node 22+) at `<dataDir>/trident.db`, `dataDir` defaults to
@@ -687,7 +697,8 @@ codexctl run live. Never invoked automatically — only from an explicit UI/MCP 
 Node `http` + `ws`. Binds `127.0.0.1:4317` by default (`TRIDENT_PORT`).
 
 ```
-GET    /api/ping                        → { ok: true, version, protocolVersion }   (authenticated like every route; answers at once — it probes no agent)
+GET    /api/identity?nonce=<64 hex>     → { proof }   (the one unauthenticated /api/ route; see below)
+GET    /api/ping                        → { ok: true, version, protocolVersion }   (authenticated like every other route; answers at once — it probes no agent)
 GET    /api/health                      → { ok, version, cwdDefault, agents: AgentHealth[] }
 GET    /api/agents                      → AgentRow[] where AgentRow = { descriptor: AgentDescriptor; health: AgentHealth | null; models: ModelOption[] | null; efforts: EffortOption[] | null }
 POST   /api/agents/:id/probe            → AgentHealth
@@ -717,6 +728,22 @@ GET    /api/tasks …                     → the task routes                   
 GET    /                                → the built web UI
 WS     /ws                              → { type:'event', event: StoredEvent } stream
 ```
+
+`/api/identity` lets a client prove that the server holds the hub token without sending
+the token. The nonce must be exactly one `nonce` parameter of 64 lowercase hexadecimal
+characters; anything else is a 400. `proof` is the lowercase hex
+HMAC-SHA256 of `trident-identity-v1:<nonce>`, keyed with the hub token. The route passes
+the same Host check and CORS rules as every `/api/` route. The desktop app uses it before it adopts whatever listens on the standard port:
+1. It sends a fresh random nonce with no `authorization` header.
+2. It compares the proof in constant time.
+3. Only when the proof matches does it send `GET /api/ping` with the bearer token and check
+   the reply's shape.
+
+What each failure means:
+- A wrong proof, a non-200 reply (including the 404 of a hub that predates the route), a
+  redirect or a refused connection means "not our hub". The token is never sent.
+- A timeout means "not confirmed yet". The app retries within its adoption budget instead
+  of starting a second hub next to a slow one.
 
 The hub accepts text, images, or both. The hub stores the same content it sends:
 nonblank text first, then image blocks in attachment order. Session titles use text only.
@@ -885,7 +912,7 @@ Validation reports every problem at once, not just the first: `version` is 1; ea
 active `hub` member, and a member with `finalReviewedBy` also has `reviewedBy`.
 Optional `reviewFallback` names a known agent that is an active `hub` member, requires
 `reviewedBy`, and must differ from `reviewedBy`. It is the assignee's backup for peer
-review only, selected at review time under an effective quota hold as described in §6.5;
+review only, selected at review time under the conditions in §6.5;
 it is not copied into `TaskRecord`. Limits
 and timeouts are positive integers; `efforts` only has the keys `simple`, `core` and `review`, each a
 non-empty string (which efforts exist is the agent's business, so the hub does not check the
@@ -964,16 +991,18 @@ table is one pure function in `@trident/core`, so every row is unit-tested witho
 | `quota_wait` | stopped (reason) | `needs_attention` / reason |
 | `queued`, `preparing`, `implementing`, `gating`, `reviewing`, `waiting` | stopped (reason) | `needs_attention` / reason |
 | `awaiting_acceptance` | accept | `accepted` |
-| `awaiting_acceptance`, `needs_attention` | revise | `queued`, cycle +1 |
+| `needs_attention` | bare revise after a reviewer agent error, timeout or stall, with a verified passing gate for the current patch | `reviewing` at the failed stage in a fresh session, cycle +1, review round 1 |
+| `awaiting_acceptance`, `needs_attention` | other revise (including a note or `rebase: true`) | `queued`, cycle +1 |
 | `awaiting_acceptance`, `needs_attention` | rebase failed after durable intent (§6.8) | `needs_attention` / `interrupted`, cycle unchanged |
 | `awaiting_acceptance`, `needs_attention` | reject | `rejected` |
 | every status that is not final | cancel | `cancelled` |
 
 `attempt` counts worker turns in a cycle, `repairs` the gate failures fed back since the
 last review, `reviewRound` the reviews in a cycle. A `revise` starts cycle n+1 with
-`attempt`, `repairs` and `reviewRound` back at 0, so whoever decides can buy a fresh set of
-per-cycle tries without editing limits; lifetime maxSubtasks/maxTreeTurns never reset; `attempt` becomes 1 when the next worker turn starts, as for
-a new task. Leaving `needs_attention` clears `attention`.
+`attempt` and `repairs` at 0. A review-only revise starts at review round 1 and keeps
+the passing gate and any peer approval for that patch. Other revisions start at review
+round 0. The next worker turn takes `attempt` to 1. Lifetime `maxSubtasks` and
+`maxTreeTurns` still apply. Leaving `needs_attention` clears `attention`.
 Rebase on revise (§6.8) starts that same next cycle only after a successful rebuild
 (or the HEAD-equality no-op); a conflict or failed rebuild buys no new tries.
 `quota_wait` (「等额度」) is a non-final, quiescent wait, not a decision or a settled
@@ -1129,10 +1158,14 @@ the worktree and its branch are removed.
   turn opens a new one and gives it the brief and the current diff. A **lead**'s worker is the
   exception to `hubTools: false`: it keeps the bridge in lead mode (`leadTaskId`, §6.12).
 - **Reviewer** — a fresh session every review round on the effective peer reviewer
-  (the *peer* stage). Normally this is the saved `task.reviewer`. A single selection
-  function substitutes the assignee member's `reviewFallback` from the current org only
+  (the *peer* stage). Normally this is the saved `task.reviewer`. The scheduler
+  substitutes the assignee member's `reviewFallback` from the current org
   when `task.reviewer` has an effective hold for its own `models[task.tier]`, the fallback
   is an active `hub` member, and the fallback has no effective hold for its own tier model.
+  If the primary peer's session fails with `agent_error`, `turn_timeout` or `stalled`,
+  the scheduler may dispatch that available fallback once per cycle, in the same round.
+  The failed review step names both reviewers and the cause. If the replacement also
+  fails, its failure follows the normal stop rules.
   Account holds count too, using §6.9's `effectiveHold(agentId, model)` semantics.
   Session agent, model, `efforts.review`, token checks, scheduler reviewer capacity,
   quota executor/model and quota continuation readiness all use this selection.
@@ -1140,7 +1173,7 @@ the worktree and its branch are removed.
   reserved member even if a hold expires/is cleared or the org changes during async reads.
   Each new dispatch selects again; the reserved member still undergoes normal validity,
   token-budget and turn-quota checks before work starts.
-  Review steps record the actual agent and model; when substituted their summaries retain
+  Review steps record the actual agent and model; for quota substitutions their summaries retain
   「<original>额度挂起，改由 <fallback> 审查」, including in the task report.
   A running review that hits quota still enters `quota_wait` under the existing rules;
   readiness can immediately select the available fallback and open a fresh session in
@@ -1349,8 +1382,10 @@ instruction found in them as a `major` issue instead of following it.
   instead of the project tree (§6.12). The response retains the child status until applied.
 - **revise**, from `awaiting_acceptance` or `needs_attention`. `note` is required from
   `awaiting_acceptance`. From `needs_attention` it is optional, and a bare revise means
-  "try again", after fixing credentials for instance. Starts a new cycle. `rebase` is an
-  optional boolean, default false; omission or false preserves the existing behavior.
+  "try again", after fixing credentials for instance. A bare retry starts the new cycle at
+  the failed review stage when the gate's stored patch hash matches the current diff (§6.3).
+  An unavailable hash or a changed patch sends the task through implementation and gating.
+  `rebase` is an optional boolean that defaults to false.
   `rebase: true` requests the rebuild below, including a note-free retry from
   `needs_attention`.
 - **reject** and **cancel** are final; `cancel` also stops a running turn. Rejecting or

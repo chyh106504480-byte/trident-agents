@@ -649,6 +649,24 @@ describe('decisions (accept, revise, rebase_failed, reject, cancel)', () => {
     }
   })
 
+  it('starts a review-only revise at the failed stage with a fresh cycle and lifetime usage intact', () => {
+    for (const stage of ['peer', 'final'] as const) {
+      for (const reason of ['agent_error', 'turn_timeout', 'stalled'] as const) {
+        const task = makeTask({ status: 'needs_attention', attention: { reason, message: 'session failed' },
+          finalReviewer: 'codex', cycle: 2, attempt: 3, repairs: 1, reviewRound: 2, treeTurns: 8,
+          usage: { tokens: 54, turns: 7 }, turnAllowance: 9 })
+        const next = applySignal(task, { type: 'revise', retryStage: stage }, 999)
+        assert.deepEqual(next, { ...task, status: 'reviewing', attention: null, reviewStage: stage,
+          cycle: 3, attempt: 0, repairs: 0, reviewRound: 1, updatedAt: 999 })
+      }
+    }
+    for (const reason of ['budget', 'review_exhausted', 'review_unusable', 'interrupted'] as const) {
+      assertInvalidTransition(makeTask({ status: 'needs_attention', attention: { reason, message: 'stop' } }),
+        { type: 'revise', retryStage: 'peer' })
+    }
+    assertInvalidTransition(makeTask({ status: 'awaiting_acceptance' }), { type: 'revise', retryStage: 'peer' })
+  })
+
   it('handles rebase_failed for solo root tasks in DECISION_STATUSES', () => {
     for (const status of DECISION_STATUSES) {
       for (const mode of [undefined, 'solo'] as const) {

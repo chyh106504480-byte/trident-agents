@@ -83,9 +83,12 @@ describe('Antigravity adapter', { skip: process.platform !== 'darwin' }, () => {
     })
     syncBuiltinESMExports()
     try {
-      const files = { readText: async () => { assert.fail('health read credential content'); return null } }
+      const options = {
+        versionTimeoutMs: FAKE_PROCESS_START_WAIT_MS,
+        readText: async () => assert.fail('health read credential content'),
+      }
       // A keychain-only login (agy 1.5.11+) leaves no file the sandbox can copy.
-      const missing = await probeAgent(f.descriptor, undefined, files)
+      const missing = await probeAgent(f.descriptor, undefined, options)
       assert.equal(missing.installed, true)
       assert.equal(missing.authenticated, false)
       assert.equal(missing.remedy, ANTIGRAVITY_LOGIN_REMEDY)
@@ -93,7 +96,7 @@ describe('Antigravity adapter', { skip: process.platform !== 'darwin' }, () => {
       assert.equal(looks, 2)
       fakes.set(legacyToken!, regular(5))
       assert.equal(findAntigravityLogin(), legacyToken)
-      assert.equal((await probeAgent(f.descriptor, undefined, files)).authenticated, true)
+      assert.equal((await probeAgent(f.descriptor, undefined, options)).authenticated, true)
       // An empty or linked Trident file is skipped exactly as the turn copy would refuse it.
       fakes.set(tridentToken!, regular(0))
       assert.equal(findAntigravityLogin(), legacyToken)
@@ -102,9 +105,9 @@ describe('Antigravity adapter', { skip: process.platform !== 'darwin' }, () => {
       fakes.set(tridentToken!, regular(7))
       assert.equal(findAntigravityLogin(), tridentToken)
       fakes.set(legacyToken!, null)
-      assert.equal((await probeAgent(f.descriptor, undefined, files)).authenticated, true)
+      assert.equal((await probeAgent(f.descriptor, undefined, options)).authenticated, true)
       process.env.PATH = f.project
-      const uninstalled = await probeAgent(f.descriptor)
+      const uninstalled = await probeAgent(f.descriptor, undefined, options)
       assert.equal(uninstalled.installed, false)
       assert.equal(uninstalled.remedy, '安装 Antigravity CLI（agy），确认 ~/.local/bin/agy 在 PATH 上')
     } finally {

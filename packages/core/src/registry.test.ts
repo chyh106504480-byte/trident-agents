@@ -4,7 +4,7 @@ import { mkdtempSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'no
 import { homedir, tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { after, describe, it, mock } from 'node:test'
+import { after, afterEach, beforeEach, describe, it, mock } from 'node:test'
 import { TridentError } from '@trident/protocol'
 import type {
   AgentDescriptor,
@@ -32,7 +32,7 @@ import { createOrchestrator, turnFailure } from './orchestrator.js'
 import { createHub, mergeObservedFailure, normalizeSessionTags, stallHint, withOpener } from './registry.js'
 import type { Hub } from './registry.js'
 import { createSessionStore } from './session-store.js'
-import { FAKE_AGENT_WAIT_MS, freshStore, createTestHub, seedSession } from './test-support.js'
+import { FAKE_AGENT_WAIT_MS, freshStore, createTestHub, deferredTest, seedSession } from './test-support.js'
 
 describe('prompt images', () => {
   it('rejects invalid or unsupported images before appending a turn', { timeout: FAKE_AGENT_WAIT_MS }, async () => {
@@ -76,7 +76,7 @@ describe('authentication failures', () => {
     const dir = mkdtempSync(join(tmpdir(), 'trident-glm-'))
     try {
       const file = join(dir, 'key')
-      const descriptor = defaultDescriptors('/tmp').find((item) => item.id === 'glm')!
+      const descriptor = defaultDescriptors('/tmp', { TRIDENT_GLM: '1' }).find((item) => item.id === 'glm')!
       const testDescriptor = { ...descriptor, envFromFile: { ANTHROPIC_AUTH_TOKEN: file } }
       writeFileSync(file, 'fake-test-key\n')
       assert.equal(agentEnvironment(testDescriptor).ANTHROPIC_AUTH_TOKEN, 'fake-test-key')
@@ -103,7 +103,7 @@ describe('authentication failures', () => {
     const dir = mkdtempSync(join(tmpdir(), 'trident-glm-health-'))
     try {
       const file = join(dir, 'key')
-      const descriptor = { ...defaultDescriptors('/tmp').find((item) => item.id === 'glm')!,
+      const descriptor = { ...defaultDescriptors('/tmp', { TRIDENT_GLM: '1' }).find((item) => item.id === 'glm')!,
         envFromFile: { ANTHROPIC_AUTH_TOKEN: file } }
       writeFileSync(file, 'fake-test-key')
       const valid = await probeAgent(descriptor)
@@ -265,9 +265,10 @@ describe('provider quota holds', () => {
   it('uses the next local AM or PM occurrence including midnight and DST transitions', () => {
     const cases = [
       ['2026-10-19T03:59:00Z', '12:05 AM', '2026-10-19T04:05:00Z'],
-      ['2026-10-19T04:06:00Z', '12:05 AM', '2026-10-20T04:05:00Z'],
+      ['2026-10-19T04:06:00Z', '12:05 AM', '2026-10-19T04:07:00Z'],
+      ['2026-10-19T04:21:00Z', '12:05 AM', '2026-10-20T04:05:00Z'],
       ['2026-10-19T15:59:00Z', '12:00 PM', '2026-10-19T16:00:00Z'],
-      ['2026-10-19T16:00:00Z', '12:00 PM', '2026-10-20T16:00:00Z'],
+      ['2026-10-19T16:00:00Z', '12:00 PM', '2026-10-19T16:01:00Z'],
       ['2026-10-19T16:01:00Z', '11:59 PM', '2026-10-20T03:59:00Z'],
       ['2026-11-01T05:45:00Z', '1:30 AM', '2026-11-01T06:30:00Z'],
       ['2026-03-08T06:00:00Z', '2:30 AM', '2026-03-09T06:30:00Z'],
@@ -310,9 +311,9 @@ describe('provider quota holds', () => {
 
   it('uses Pacific midnight policy across Gemini spring and fall DST days', () => {
     for (const [at, expected] of [
-      ['2026-03-08T08:00:00Z', '2026-03-09T07:00:00Z'],
+      ['2026-03-08T08:00:00Z', '2026-03-08T08:01:00Z'],
       ['2026-03-08T09:30:00Z', '2026-03-09T07:00:00Z'],
-      ['2026-11-01T07:00:00Z', '2026-11-02T08:00:00Z'],
+      ['2026-11-01T07:00:00Z', '2026-11-01T07:01:00Z'],
       ['2026-11-01T09:30:00Z', '2026-11-02T08:00:00Z'],
     ]) {
       const hold = quotaHoldForFailure({ ...base, agent: { id: 'gemini', kind: 'gemini' }, message: 'You have exhausted your daily quota on this model.', now: Date.parse(at), quota: metadata(NaN) })
@@ -795,21 +796,48 @@ describe('permission wait visibility', () => {
 })
 
 describe('background health refresh', () => {
-  it('publishes repeated fresh readings and stops synchronously with disposal', async () => {
+  function countReadings(label: string) {
+    const second = deferredTest()
+    let count = 0
+    return {
+      get count() { return count },
+      record() {
+        count += 1
+        if (count === 2) second.resolve()
+      },
+      async waitForTwo() {
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const deadline = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new TridentError('timeout', `expected at least two ${label}, got ${count}`))
+          }, 5_000)
+        })
+        try {
+          await Promise.race([second.promise, deadline])
+        } finally {
+          clearTimeout(timer)
+        }
+      },
+    }
+  }
+
+  it('publishes repeated fresh readings and stops synchronously with disposal', async (t) => {
     const { bus, hub, store } = createTestHub([mockDescriptor], { healthRefreshMs: 20 })
-    let events = 0
-    const unsubscribe = bus.subscribe({ kinds: ['agent.health'] }, () => { events += 1 })
-
+    const events = countReadings('health events')
+    const unsubscribe = bus.subscribe({ kinds: ['agent.health'] }, events.record)
+    t.after(() => {
+      unsubscribe()
+      store.close()
+    })
+    try {
+      await events.waitForTwo()
+    } finally {
+      await hub.dispose()
+    }
+    const stoppedAt = events.count
+    // Keep this observation window to verify that no events arrive after disposal.
     await new Promise((resolve) => setTimeout(resolve, 70))
-    assert.ok(events >= 2, `expected at least two health events, got ${events}`)
-
-    await hub.dispose()
-    const stoppedAt = events
-    await new Promise((resolve) => setTimeout(resolve, 70))
-    assert.equal(events, stoppedAt)
-
-    unsubscribe()
-    store.close()
+    assert.equal(events.count, stoppedAt)
   })
 
   it('clears its interval synchronously when disposal begins', async () => {
@@ -846,14 +874,15 @@ describe('background health refresh', () => {
     }
   })
 
-  it('does not overlap slow background rounds', async () => {
+  it('does not overlap slow background rounds', async (t) => {
     const { hub, store } = createTestHub([mockDescriptor], { healthRefreshMs: 10 })
+    t.after(() => store.close())
     const agentAdapter = hub.adapter('mock')
     let active = 0
     let maximumActive = 0
-    let calls = 0
+    const calls = countReadings('slow probes')
     agentAdapter.health = async () => {
-      calls += 1
+      calls.record()
       active += 1
       maximumActive = Math.max(maximumActive, active)
       await new Promise((resolve) => setTimeout(resolve, 35))
@@ -869,13 +898,13 @@ describe('background health refresh', () => {
       }
     }
 
-    await new Promise((resolve) => setTimeout(resolve, 100))
-    hub.beginDispose()
-    await hub.dispose()
-
-    assert.ok(calls >= 2, `expected repeated probes, got ${calls}`)
+    try {
+      await calls.waitForTwo()
+    } finally {
+      hub.beginDispose()
+      await hub.dispose()
+    }
     assert.equal(maximumActive, 1)
-    store.close()
   })
 
   it('does not schedule background probes when the interval is zero', async () => {
@@ -902,8 +931,9 @@ describe('background health refresh', () => {
     store.close()
   })
 
-  it('logs a failed round and retries on the next interval', async () => {
+  it('logs a failed round and retries on the next interval', async (t) => {
     const store = freshStore()
+    t.after(() => store.close())
     const bus = createEventBus()
     const lines: string[] = []
     const logger = createLogger('test', (line) => lines.push(line))
@@ -916,10 +946,10 @@ describe('background health refresh', () => {
       healthRefreshMs: 15,
     })
     const agentAdapter = hub.adapter('mock')
-    let calls = 0
+    const calls = countReadings('probe calls')
     agentAdapter.health = async () => {
-      calls += 1
-      if (calls === 1) throw new Error('test probe failure')
+      calls.record()
+      if (calls.count === 1) throw new TridentError('adapter_failed', 'test probe failure')
       return {
         id: 'mock',
         installed: true,
@@ -931,12 +961,12 @@ describe('background health refresh', () => {
       }
     }
 
-    await new Promise((resolve) => setTimeout(resolve, 60))
-    await hub.dispose()
-
-    assert.ok(calls >= 2, `expected a retry after failure, got ${calls} call(s)`)
+    try {
+      await calls.waitForTwo()
+    } finally {
+      await hub.dispose()
+    }
     assert.ok(lines.some((line) => line.includes('WARN') && line.includes('test probe failure')))
-    store.close()
   })
 })
 
@@ -1727,6 +1757,79 @@ describe('lead session scope', () => {
       store.close()
     }
   })
+})
+
+describe('prompt admission', { timeout: 5_000 }, () => {
+  let fixture: ReturnType<typeof createTestHub>
+  beforeEach(() => {
+    fixture = createTestHub([mockDescriptor], { healthRefreshMs: 0 })
+  })
+  afterEach(async () => {
+    await fixture.hub.dispose()
+    fixture.store.close()
+  })
+
+  it('accepts exactly one simultaneous prompt on an idle session', async () => {
+    const { hub } = fixture
+    const { id } = await hub.createSession('mock', { cwd: '/tmp' })
+    const [first, second] = await Promise.allSettled([hub.prompt(id, 'first'), hub.prompt(id, 'second')])
+    assert.ok(first.status === 'fulfilled')
+    assert.ok(second.status === 'rejected' && second.reason instanceof TridentError)
+    assert.equal(second.reason.code, 'session_busy')
+    assert.equal(second.reason.message, `Session is busy: ${id}`)
+    const events = hub.events(id)
+    assert.deepEqual(events.filter(e => e.kind === 'turn.start').map(e => e.promptId), [first.value.promptId])
+    assert.equal(events.filter(e => e.kind === 'message' && e.role === 'user').length, 1)
+  })
+
+  it('admits a retry after the adapter fails during preparation', async (t) => {
+    const { hub, store } = fixture
+    const live = await hub.createSession('mock', { cwd: '/tmp' })
+    const { id } = store.createSession({ ...live, id: 'ses_stored', externalId: 'mock_stored' })
+    const resume = t.mock.method(hub.adapter('mock'), 'resumeSession')
+    resume.mock.mockImplementationOnce(async () => { throw new TridentError('adapter_failed', 'resume failed') })
+    await assert.rejects(hub.prompt(id, 'first'), { code: 'adapter_failed', message: 'resume failed' })
+    assert.deepEqual(hub.events(id), [])
+    const result = await hub.promptAndWait(id, 'retry', { timeoutMs: 3_000 })
+    assert.equal(result.stopReason, 'end_turn')
+    assert.match(result.reply, /PONG: retry/)
+  })
+
+  it('admits concurrent prompts on different sessions', async () => {
+    const { hub } = fixture
+    const a = await hub.createSession('mock', { cwd: '/tmp' })
+    const b = await hub.createSession('mock', { cwd: '/tmp' })
+    await Promise.all([hub.prompt(a.id, '[stall] first'), hub.prompt(b.id, '[stall] second')])
+    assert.equal(hub.session(a.id).status, 'running')
+    assert.equal(hub.session(b.id).status, 'running')
+  })
+
+  it('keeps a replacement busy when cancellation of its predecessor returns late', async (t) => {
+    const { hub } = fixture
+    const { id } = await hub.createSession('mock', { cwd: '/tmp' })
+    const acknowledgement = deferredTest()
+    t.mock.method(hub.adapter('mock'), 'cancel', () => acknowledgement.promise)
+    const interrupted = assert.rejects(hub.prompt(id, 'interrupted'), { code: 'cancelled' })
+    const cancelling = hub.cancel(id)
+    try {
+      await Promise.all([interrupted, hub.prompt(id, '[stall] replacement')])
+    } finally {
+      acknowledgement.resolve()
+      await cancelling
+    }
+    await assert.rejects(hub.prompt(id, 'third'), { code: 'session_busy' })
+  })
+
+  for (const action of ['cancel', 'closeSession'] as const) {
+    it(`discards the preparing prompt on ${action}`, async () => {
+      const { hub } = fixture
+      const { id } = await hub.createSession('mock', { cwd: '/tmp' })
+      const rejected = assert.rejects(hub.prompt(id, 'interrupted'), { code: 'cancelled' })
+      await Promise.all([rejected, hub[action](id)])
+      if (action === 'cancel') await hub.prompt(id, 'replacement')
+      assert.equal(hub.events(id).filter(e => e.kind === 'turn.start').length, action === 'cancel' ? 1 : 0)
+    })
+  }
 })
 
 describe('promptAndWait reply belongs to its own turn', () => {

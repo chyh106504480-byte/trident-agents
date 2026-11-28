@@ -975,7 +975,7 @@ exec "$@"
       await stop()
     }
     for (const kind of ['dsh', 'gemini'] as const) {
-      const descriptor = defaultDescriptors('/tmp').find((entry) => entry.kind === kind)!
+      const descriptor = defaultDescriptors('/tmp', { TRIDENT_GEMINI_API: '1' }).find((entry) => entry.kind === kind)!
       const unsupported = createAcpAdapter({ descriptor: { ...descriptor, command: '/must-not-start' }, logger: createLogger('test', () => {}), verifyBeforeStart: async () => {} })
       try {
         await assert.rejects(unsupported.createSession({ cwd: project, leadTaskId: 'tsk_0123456789ab', mcpServers: [bridge] }), { code: 'not_supported' })

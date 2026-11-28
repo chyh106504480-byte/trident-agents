@@ -9,6 +9,7 @@ import { ANTIGRAVITY_LOGIN_REMEDY, antigravityEnabled, findAntigravityLogin } fr
 import { mockDescriptor } from './mock-adapter.js'
 
 const execFileAsync = promisify(execFile)
+const defaultVersionTimeoutMs = 5_000
 
 const dshRemedy = 'dsh web → Settings → Models 中粘贴 key（会写入 ~/.dsh/.credentials.yaml）。'
 
@@ -18,6 +19,9 @@ const fileKeyRemedy = '把智谱 Coding Plan 的 API key 写进 ~/.trident/glm.k
 
 const quotaMinute = 60_000
 const quotaDay = 24 * 60 * quotaMinute
+// Allow for late provider messages, then leave a short pause before retrying.
+const quotaClockGraceMs = 15 * quotaMinute
+const quotaClockRetryMs = quotaMinute
 
 const quotaClock = (timeZone: string): Intl.DateTimeFormat => new Intl.DateTimeFormat('en-US', {
   timeZone, year: 'numeric', month: '2-digit', day: '2-digit',
@@ -42,7 +46,7 @@ const quotaInstants = (civil: number, clock: Intl.DateTimeFormat): number[] => {
     .sort((a, b) => a - b)
 }
 
-const quotaClockReset = (text: string, timeZone: string, now: number): number | null => {
+const quotaClockReset = (text: string, timeZone: string, now: number, graceMs = quotaClockGraceMs): number | null => {
   const match = /^(?:(\d{4})-(\d{2})-(\d{2})[T\s]+)?(\d{1,2})(?::(\d{2}))?\s*(AM|PM)?$/i.exec(text.trim())
   if (!match) return null
   let hour = Number(match[4])
@@ -60,8 +64,12 @@ const quotaClockReset = (text: string, timeZone: string, now: number): number | 
     const checked = new Date(civil)
     if (checked.getUTCFullYear() !== year || checked.getUTCMonth() !== month || checked.getUTCDate() !== day) return null
     for (const delta of explicitDate ? [0] : [0, quotaDay]) {
-      const next = quotaInstants(civil + delta, clock).find((at) => at > now)
+      const instants = quotaInstants(civil + delta, clock)
+      const next = instants.find((at) => at > now)
       if (next !== undefined) return next
+      if (!explicitDate && delta === 0 && instants.some((at) => at <= now && now - at <= graceMs)) {
+        return now + quotaClockRetryMs
+      }
     }
   } catch {
     // An invalid provider zone must not prevent recognition or the backoff fallback.
@@ -90,7 +98,7 @@ const quotaMessageReset = (kind: AgentDescriptor['kind'], message: string, local
 
 /** Removes Antigravity effort suffixes so quota identity uses the base model. */
 export function normalizeQuotaModel(model: string | null | undefined): string | null {
-  return model?.replace(/-(?:low|medium|high|xhigh)$/, '') || null
+  return model?.replace(/-(?:low|medium|high|xhigh|max)$/, '') || null
 }
 
 /** Labels model holds without changing account-level messages. */
@@ -134,7 +142,7 @@ export function quotaHoldForFailure(opts: {
         until = messageReset
         source = 'message'
       } else if (agent.kind === 'gemini') {
-        const policyReset = quotaClockReset('00:00', 'America/Los_Angeles', now)
+        const policyReset = quotaClockReset('00:00', 'America/Los_Angeles', now, 0)
         if (policyReset !== null) {
           until = policyReset
           source = 'policy'
@@ -411,9 +419,20 @@ const dshFileAccess = ({ mode, note }: ReturnType<typeof dshPermissionMode>): st
   return note === null ? base : `${base}（${note}。）`
 }
 
+/** Explains how to opt into a disabled API-key adapter or use a subscription instead. */
+export function disabledAgentRemedy(agentId: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  if (agentId === 'gemini' && env.TRIDENT_GEMINI_API !== '1') {
+    return 'gemini（Gemini CLI，按 API key 计费）默认不启用。要用 Google 的模型，请改用 agentId "agy"，model 例如 gemini-4-neon。确实要用 API key，以 TRIDENT_GEMINI_API=1 启动 hub。'
+  }
+  if (agentId === 'glm' && env.TRIDENT_GLM !== '1') {
+    return 'glm（智谱 GLM，按 API key 计费）默认不启用。确实要用，以 TRIDENT_GLM=1 启动 hub。'
+  }
+  return undefined
+}
+
 /** The agents Trident ships with, resolved against this machine. */
-export function defaultDescriptors(repoRoot: string): AgentDescriptor[] {
-  const dshMode = dshPermissionMode()
+export function defaultDescriptors(repoRoot: string, env: NodeJS.ProcessEnv = process.env): AgentDescriptor[] {
+  const dshMode = dshPermissionMode(env.DSH_PERMISSION_MODE ?? '')
   const list: AgentDescriptor[] = [
     {
       id: 'dsh',
@@ -504,14 +523,14 @@ export function defaultDescriptors(repoRoot: string): AgentDescriptor[] {
       args: [],
       defaultModel: null,
       // Off unless the owner opts in: no catalog, quota reads or turns for a public install.
-      enabled: antigravityEnabled(),
+      enabled: antigravityEnabled(env),
     },
   ]
   // The scripted agent is opt-in: it is the only agent that works with no
   // credentials at all, which makes it the right thing for demos and tests and
   // the wrong thing to show by default in a product about three real runtimes.
-  if (process.env.TRIDENT_MOCK === '1') list.push(mockDescriptor)
-  return list
+  if (env.TRIDENT_MOCK === '1') list.push(mockDescriptor)
+  return list.filter(({ id }) => disabledAgentRemedy(id, env) === undefined)
 }
 
 /** 这条报错是不是“凭据不行”，而不是别的运行期错误。 */
@@ -566,18 +585,19 @@ export function explainAuthFailure(agentId: AgentId, message: string): string {
   }
 }
 
-/** Cheap, non-blocking probe. Never prompts. Hard 5 s cap per command. */
+/** Checks installation and authentication without prompting. The version check defaults to five seconds. */
 export async function probeAgent(
   desc: AgentDescriptor,
   signal?: AbortSignal,
-  files: { readText?: typeof readText } = {},
+  options: { readText?: typeof readText; versionTimeoutMs?: number } = {},
 ): Promise<AgentHealth> {
   const checkedAt = Date.now()
+  const { versionTimeoutMs = defaultVersionTimeoutMs } = options
   let version: string
 
   try {
     const result = await execFileAsync(versionCommand[desc.kind], ['--version'], {
-      timeout: 5_000,
+      timeout: Number.isSafeInteger(versionTimeoutMs) && versionTimeoutMs > 0 ? versionTimeoutMs : defaultVersionTimeoutMs,
       windowsHide: true,
       ...((desc.kind === 'gemini' || desc.kind === 'antigravity') ? { env: { PATH: process.env.PATH } } : {}),
       signal,
@@ -595,7 +615,7 @@ export async function probeAgent(
     }
   }
 
-  const authentication = await authenticated(desc, signal, files.readText)
+  const authentication = await authenticated(desc, signal, options.readText)
   return {
     id: desc.id,
     installed: true,

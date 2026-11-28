@@ -7,9 +7,10 @@ import { app, BrowserWindow, Menu, dialog, screen, shell } from 'electron'
 import type { MenuItemConstructorOptions } from 'electron'
 import { createServer } from 'node:net'
 import { isSafeExternalUrl } from './external-links.js'
+import { probeHubIdentity } from './hub-identity.js'
 
 const HUB_START_TIMEOUT_MS = 30_000
-/** One health look at the standard port; the slowest first answer seen after a hub restart was 5 s. */
+/** Shared deadline for the identity challenge and ping on the standard port. */
 const HUB_PROBE_TIMEOUT_MS = 15_000
 /** How long an unanswered port is retried before the app refuses to guess. */
 const HUB_ADOPT_BUDGET_MS = 60_000
@@ -118,57 +119,6 @@ function readHubToken(): string | null {
 }
 
 /**
- * The URL of a Trident hub already listening on the standard port, or null.
- *
- * A hub can outlive its app — a force quit, a crash, or a SIGKILL leaves the
- * detached child holding 4317. Spawning a second hub on a random port next to
- * it looks like it works: the window opens, sessions load, and nothing says
- * that every agent's MCP registration still points at the *other* hub, so
- * cross-agent calls quietly go nowhere. Attaching to the one that is already
- * there is both correct and invisible to the user.
- */
-type Adoption = { kind: 'hub'; url: string } | { kind: 'foreign' } | { kind: 'unconfirmed' }
-
-/** One look at whatever listens on the standard port. A slow answer is not an answer: it stays `unconfirmed`. */
-async function probeStandardPort(): Promise<Adoption> {
-  const token = readHubToken()
-  if (token === null) return { kind: 'foreign' }
-  const signal = AbortSignal.timeout(HUB_PROBE_TIMEOUT_MS)
-  try {
-    let response = await fetch(`http://127.0.0.1:${DEFAULT_HUB_PORT}/api/ping`, {
-      headers: { authorization: `Bearer ${token}` },
-      signal,
-    })
-    let legacyHealth = false
-    if (response.status === 404) {
-      legacyHealth = true
-      response = await fetch(`http://127.0.0.1:${DEFAULT_HUB_PORT}/api/health`, {
-        headers: { authorization: `Bearer ${token}` },
-        signal,
-      })
-    }
-    if (!response.ok) return { kind: 'foreign' }
-    const body: unknown = await response.json()
-    if (typeof body !== 'object' || body === null) return { kind: 'foreign' }
-    // A valid token proves access, not identity. Requiring the full shape of a
-    // Trident health response as well means a different service that happens to
-    // answer 200 on this port cannot be mistaken for the hub and have the whole
-    // window pointed at it.
-    const health = body as Record<string, unknown>
-    const looksLikeTrident = health.ok === true &&
-      typeof health.version === 'string' &&
-      typeof health.protocolVersion === 'number' &&
-      (!legacyHealth || Array.isArray(health.agents))
-    if (!looksLikeTrident) return { kind: 'foreign' }
-    return { kind: 'hub', url: `http://127.0.0.1:${DEFAULT_HUB_PORT}/?token=${token}` }
-  } catch (error) {
-    // A connection that was made but did not answer in time proves nothing either way.
-    const name = error instanceof Error ? error.name : ''
-    return name === 'TimeoutError' || name === 'AbortError' ? { kind: 'unconfirmed' } : { kind: 'foreign' }
-  }
-}
-
-/**
  * The URL of a Trident hub already listening on the standard port, or null when what
  * listens there is not one.
  *
@@ -179,14 +129,17 @@ async function probeStandardPort(): Promise<Adoption> {
  * cross-agent calls quietly go nowhere. Attaching to the one that is already
  * there is both correct and invisible to the user.
  *
- * A service that does not answer in time is retried for `HUB_ADOPT_BUDGET_MS`; if it still
- * has not said what it is, this throws instead of guessing, because guessing "foreign"
- * is exactly how a second hub gets started next to a healthy one.
+ * If the identity challenge or authenticated ping times out or is aborted, retry
+ * within `HUB_ADOPT_BUDGET_MS`. Throwing when that budget expires prevents
+ * a second hub from starting alongside a slow one.
  */
 async function adoptRunningHub(): Promise<string | null> {
   const deadline = Date.now() + HUB_ADOPT_BUDGET_MS
   for (;;) {
-    const result = await probeStandardPort()
+    const token = readHubToken()
+    if (token === null) return null
+    // Older hubs cannot prove ownership, so adopting them would disclose the token on trust.
+    const result = await probeHubIdentity(DEFAULT_HUB_PORT, token, AbortSignal.timeout(HUB_PROBE_TIMEOUT_MS))
     if (result.kind === 'hub') return result.url
     if (result.kind === 'foreign') return null
     if (Date.now() >= deadline) {

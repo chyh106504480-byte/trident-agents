@@ -5,6 +5,7 @@
  * a prefix check would let a malformed `http:` through, and trusting any
  * scheme at all would let `file:` or a custom handler launch a local program.
  */
+import './hub-identity.test.js'
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { isSafeExternalUrl } from './external-links.js'

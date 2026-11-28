@@ -16,7 +16,7 @@ export type TaskSignal =
   | { type: 'review_changes'; message: string }
   | { type: 'stopped'; reason: TaskAttentionReason; message: string }
   | { type: 'accept' }
-  | { type: 'revise' }
+  | { type: 'revise'; retryStage?: NonNullable<TaskRecord['reviewStage']> }
   | { type: 'rebase_failed'; message: string }
   | { type: 'reject' }
   | { type: 'cancel' }
@@ -38,6 +38,11 @@ const invalidTransition = (task: TaskRecord, signal: TaskSignal): never => {
     'invalid_transition',
     `任务当前状态是 ${task.status}，不能处理信号 ${signal.type}`,
   )
+}
+
+/** Review session failures eligible for a fresh reviewer turn. */
+export function isReviewAgentFailure(reason: TaskAttentionReason | undefined): boolean {
+  return reason === 'agent_error' || reason === 'turn_timeout' || reason === 'stalled'
 }
 
 /** Applies one lifecycle signal without modifying the input task. */
@@ -118,12 +123,16 @@ export function applySignal(task: TaskRecord, signal: TaskSignal, now: number): 
     (task.status === 'awaiting_acceptance' || task.status === 'needs_attention')
     && signal.type === 'revise'
   ) {
+    const stage = signal.retryStage
+    if (stage && (task.status !== 'needs_attention' || !isReviewAgentFailure(task.attention?.reason)
+      || !task.reviewer || (stage === 'final' && !task.finalReviewer))) return invalidTransition(task, signal)
     patch = {
-      status: 'queued',
+      status: stage ? 'reviewing' : 'queued',
+      reviewStage: stage ?? null,
       cycle: task.cycle + 1,
       attempt: 0,
       repairs: 0,
-      reviewRound: 0,
+      reviewRound: stage ? 1 : 0,
       attention: null,
     }
   } else if (

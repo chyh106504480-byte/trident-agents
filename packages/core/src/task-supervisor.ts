@@ -58,6 +58,7 @@ import {
   FINAL_STATUSES,
   SETTLED_STATUSES,
   applySignal,
+  isReviewAgentFailure,
 } from './task-state.js'
 import type { TaskSignal } from './task-state.js'
 import type { AcceptanceJournal, RebaseJournal, TaskCleanup, TaskListFilter, TaskStore } from './task-store.js'
@@ -118,6 +119,12 @@ type ActiveTask = {
   taskId: string
   controller: AbortController
   done: Promise<void>
+}
+
+// Private evidence persisted with the timeline entry that owns it.
+type SupervisorStep = TaskStep & {
+  gatePatchHash?: string
+  fallback?: { reviewer: AgentId; reason: TaskAttentionReason }
 }
 
 type ActiveDecision = {
@@ -323,15 +330,18 @@ export function createTaskSupervisor(opts: TaskSupervisorOptions): TaskSuperviso
     .filter((hold) => hold.agentId === agentId && now() < hold.until
       && (hold.model === null || hold.model === memberModel(agentId, model)))
     .sort((a, b) => b.until - a.until)[0] ?? null
+  const availableFallback = (task: TaskRecord, org = loadedOrgs.get(task.project)): AgentId | null => {
+    const fallbackId = org?.members.find((member) => member.agentId === task.assignee)?.reviewFallback
+    const fallback = org?.members.find((member) => member.agentId === fallbackId)
+    return fallback?.active && fallback.reach === 'hub' && fallback.agentId !== task.reviewer
+      && !effectiveHold(fallback.agentId, fallback.models?.[task.tier] ?? null)
+      ? fallback.agentId : null
+  }
   const effectivePeerReviewer = (task: TaskRecord, org = loadedOrgs.get(task.project)): string | null => {
     if (task.reviewer === null) return null
     const reviewer = org?.members.find((member) => member.agentId === task.reviewer)
     if (!effectiveHold(task.reviewer, reviewer?.models?.[task.tier] ?? null)) return task.reviewer
-    const fallbackId = org?.members.find((member) => member.agentId === task.assignee)?.reviewFallback
-    const fallback = org?.members.find((member) => member.agentId === fallbackId)
-    return fallback?.active && fallback.reach === 'hub'
-      && !effectiveHold(fallback.agentId, fallback.models?.[task.tier] ?? null)
-      ? fallback.agentId : task.reviewer
+    return availableFallback(task, org) ?? task.reviewer
   }
   const quotaExecutor = (task: TaskRecord, org = loadedOrgs.get(task.project)): string | null => task.quotaResume?.status === 'reviewing'
     ? task.quotaResume.reviewStage === 'final' ? task.finalReviewer ?? null : effectivePeerReviewer(task, org)
@@ -803,10 +813,12 @@ export function createTaskSupervisor(opts: TaskSupervisorOptions): TaskSuperviso
   )
 
   // Keep the substitution visible after verdicts, failures and cancellation replace the summary.
-  const reviewStepSummary = (taskId: string, step: Pick<TaskStep, 'kind' | 'stage' | 'agentId'>, summary: string): string => {
+  const reviewStepSummary = (taskId: string, step: Pick<TaskStep, 'kind' | 'stage' | 'agentId' | 'cycle' | 'attempt'>, summary: string): string => {
     const original = requireTask(taskId).reviewer
     if (step.kind !== 'review' || (step.stage ?? 'peer') !== 'peer' || step.agentId === null
       || original === null || step.agentId === original) return summary
+    if (opts.tasks.steps(taskId).some((prior: SupervisorStep) => prior.cycle === step.cycle
+      && prior.attempt === step.attempt && prior.fallback?.reviewer === step.agentId)) return summary
     const prefix = `${original}额度挂起，改由 ${step.agentId} 审查`
     return summary.startsWith(prefix) ? summary : `${prefix}；${summary}`
   }
@@ -823,7 +835,7 @@ export function createTaskSupervisor(opts: TaskSupervisorOptions): TaskSuperviso
   const changeStep = (
     taskId: string,
     step: TaskStep,
-    patch: Partial<TaskStep>,
+    patch: Partial<SupervisorStep>,
     preserveSummary = false,
   ): Promise<TaskStep> => serial(taskId, () => {
     const normalized = patch.summary === undefined
@@ -1117,6 +1129,21 @@ export function createTaskSupervisor(opts: TaskSupervisorOptions): TaskSuperviso
     }
   }
 
+  const failAgentStep = async (taskId: string, step: TaskStep, reason: TaskAttentionReason, message: string): Promise<void> => {
+    const task = requireTask(taskId)
+    const fallback = step.kind === 'review' && (step.stage ?? 'peer') === 'peer'
+      && step.agentId === task.reviewer && isReviewAgentFailure(reason)
+      && !opts.tasks.steps(taskId).some((prior: SupervisorStep) => prior.cycle === task.cycle && prior.fallback)
+      ? availableFallback(task) : null
+    await changeStep(taskId, step, {
+      status: 'failed', endedAt: now(), error: message,
+      summary: fallback ? `${step.agentId} 审查出错，改由 ${fallback} 审查：${message}` : message,
+      ...(fallback ? { fallback: { reviewer: fallback, reason } } : {}),
+    })
+    // A pending fallback remains reviewing so the queue can reserve the replacement's own slot.
+    if (!fallback) await transition(taskId, { type: 'stopped', reason, message })
+  }
+
   const stopForTurn = async (
     taskId: string,
     step: TaskStep,
@@ -1146,13 +1173,8 @@ export function createTaskSupervisor(opts: TaskSupervisorOptions): TaskSuperviso
       : result.kind === 'stalled'
         ? `${actor}长时间没有产生事件，已经取消这一轮。`
         : errorMessage(result.error)
-    await changeStep(taskId, step, {
-      status: 'failed',
-      summary: message,
-      error: message,
-      endedAt: now(),
-    })
     if (result.kind === 'failed' && result.quotaHold) {
+      await changeStep(taskId, step, { status: 'failed', summary: message, error: message, endedAt: now() })
       const observedHold = result.quotaHold
       // The continuation and one-time fuse refund must survive a crash together.
       const updated = await updateTask(taskId, (task) => {
@@ -1170,12 +1192,12 @@ export function createTaskSupervisor(opts: TaskSupervisorOptions): TaskSuperviso
         leases.delete(taskId)
         kick()
       }
-    } else await transition(taskId, { type: 'stopped', reason, message })
+    } else await failAgentStep(taskId, step, reason, message)
     return true
   }
 
   const implementPurpose = (task: TaskRecord, steps: TaskStep[]): ImplementPurpose => {
-    if (task.cycle > 1 && task.attempt === 1) return 'revise'
+    if (task.cycle > 1 && task.attempt === 1 && task.reviewRound === 0) return 'revise'
     if (task.quotaResume?.waits && task.quotaResume.status === 'implementing' && task.quotaResume.purpose) return task.quotaResume.purpose
     const previous = steps.findLast((step) => step.kind === 'gate' || step.kind === 'review')
     if (previous?.kind === 'gate' && previous.status === 'failed') return 'repair'
@@ -1437,6 +1459,17 @@ export function createTaskSupervisor(opts: TaskSupervisorOptions): TaskSuperviso
     }
   }
 
+  const reviewablePatchHash = async (task: TaskRecord, signal: AbortSignal): Promise<string | undefined> => {
+    try {
+      return patchHash(await opts.worktrees.diff(taskInfo(task), signal))
+    } catch (error) {
+      throwIfAborted(signal)
+      // Missing evidence disables the shortcut without blocking the ordinary gate or revision.
+      opts.logger.warn('无法核对补丁哈希，重试时需要重新运行闸门', { taskId: task.id, error: errorMessage(error) })
+      return undefined
+    }
+  }
+
   const runTaskGate = async (
     task: TaskRecord,
     org: OrgSpec,
@@ -1472,6 +1505,8 @@ export function createTaskSupervisor(opts: TaskSupervisorOptions): TaskSuperviso
       const info = taskInfo(task)
       const changedFiles = await opts.worktrees.changedFiles(info, signal)
       const logDir = await opts.worktrees.runDir(task.project, task.id)
+      // Bind the evidence to the input patch, even if a gate command edits the worktree.
+      const gatePatchHash = task.reviewer ? await reviewablePatchHash(task, signal) : undefined
       const result = await gate({
         worktree: info.path,
         spec: org.project.gate,
@@ -1484,7 +1519,7 @@ export function createTaskSupervisor(opts: TaskSupervisorOptions): TaskSuperviso
       const unsafe = result.findings.find((finding) => unsafeProcesses(finding.message))
       if (unsafe) throw new TridentError('cancelled', unsafe.message)
       if (result.passed) {
-        await changeStep(task.id, step, { status: 'passed', summary: '闸门通过', gate: result, endedAt: now() })
+        await changeStep(task.id, step, { status: 'passed', summary: '闸门通过', gate: result, gatePatchHash, endedAt: now() })
         await transition(task.id, { type: 'gate_passed' })
       } else {
         const summary = gateFailureSummary(result)
@@ -1551,9 +1586,12 @@ export function createTaskSupervisor(opts: TaskSupervisorOptions): TaskSuperviso
       if (reviewer === undefined || !reviewer.active || reviewer.reach !== 'hub') {
         throw new TridentError('agent_unavailable', `审查者 ${reviewerId} 不是启用中的 hub 成员。`)
       }
-      const peer = stage === 'final' ? requireDetail(task.id).steps.findLast((candidate) =>
+      const steps = opts.tasks.steps(task.id)
+      const gateStep: SupervisorStep | undefined = steps.findLast((candidate) => candidate.kind === 'gate')
+      const peer = stage === 'final' ? steps.findLast((candidate) =>
         candidate.kind === 'review' && (candidate.stage ?? 'peer') === 'peer'
-        && candidate.cycle === task.cycle && candidate.attempt === task.attempt
+        && ((candidate.cycle === task.cycle && candidate.attempt === task.attempt)
+          || (task.attempt === 0 && gateStep !== undefined && candidate.seq > gateStep.seq))
         && candidate.status === 'passed' && candidate.review?.verdict === 'approve',
       )?.review ?? null : null
       if (stage === 'final' && peer === null) {
@@ -1574,7 +1612,22 @@ export function createTaskSupervisor(opts: TaskSupervisorOptions): TaskSuperviso
       sessionId = session.id
       step = await changeStep(task.id, step, { sessionId })
       const info = taskInfo(task)
-      const diff = await opts.worktrees.diff(info, signal)
+      let diff: string
+      try {
+        diff = await opts.worktrees.diff(info, signal)
+      } catch (error) {
+        if (signal.aborted) throw error
+        const message = `无法读取待审查的补丁：${errorMessage(error)}`
+        await changeStep(task.id, step, { status: 'failed', summary: message, error: message, endedAt: now() })
+        await transition(task.id, { type: 'stopped', reason: 'setup_failed', message })
+        return
+      }
+      if (task.attempt === 0 && gateStep?.gatePatchHash !== patchHash(diff)) {
+        const message = '当前补丁与闸门通过时不同，请重新运行实现和闸门。'
+        await changeStep(task.id, step, { status: 'failed', summary: message, error: message, endedAt: now() })
+        await transition(task.id, { type: 'stopped', reason: 'setup_failed', message })
+        return
+      }
       const report: WorkerReport | null = requireDetail(task.id).steps.findLast(
         (candidate) => candidate.report !== undefined,
       )?.report ?? null
@@ -1586,7 +1639,7 @@ export function createTaskSupervisor(opts: TaskSupervisorOptions): TaskSuperviso
           org.project,
           diff,
           report,
-          requireDetail(task.id).steps.findLast((candidate) => candidate.kind === 'gate')?.gate ?? null,
+          gateStep?.gate ?? null,
           requireDetail(task.id).steps
             .filter((candidate) => candidate.kind === 'decision')
             .sort((left, right) => left.seq - right.seq)
@@ -1606,8 +1659,7 @@ export function createTaskSupervisor(opts: TaskSupervisorOptions): TaskSuperviso
       }
       if (turn.stopReason === 'error') {
         const message = turn.error ?? '审查者会话以 error 结束，但没有说明原因。'
-        await changeStep(task.id, step, { status: 'failed', summary: message, error: message, endedAt: now() })
-        await transition(task.id, { type: 'stopped', reason: 'agent_error', message })
+        await failAgentStep(task.id, step, 'agent_error', message)
         return
       }
       let verdict = parseReviewVerdict(turn.reply)
@@ -1633,7 +1685,7 @@ export function createTaskSupervisor(opts: TaskSupervisorOptions): TaskSuperviso
             org.project,
             diff,
             report,
-            requireDetail(task.id).steps.findLast((candidate) => candidate.kind === 'gate')?.gate ?? null,
+            gateStep?.gate ?? null,
             notesOf(task.id),
             peer,
             retryContext,
@@ -1645,8 +1697,7 @@ export function createTaskSupervisor(opts: TaskSupervisorOptions): TaskSuperviso
         }
         if (turn.stopReason === 'error') {
           const message = turn.error ?? '审查者会话以 error 结束，但没有说明原因。'
-          await changeStep(task.id, step, { status: 'failed', summary: message, error: message, endedAt: now() })
-          await transition(task.id, { type: 'stopped', reason: 'agent_error', message })
+          await failAgentStep(task.id, step, 'agent_error', message)
           return
         }
         verdict = parseReviewVerdict(turn.reply)
@@ -1673,8 +1724,7 @@ export function createTaskSupervisor(opts: TaskSupervisorOptions): TaskSuperviso
         return
       }
       const message = errorMessage(error)
-      await changeStep(task.id, step, { status: 'failed', summary: message, error: message, endedAt: now() })
-      await transition(task.id, { type: 'stopped', reason: 'agent_error', message })
+      await failAgentStep(task.id, step, 'agent_error', message)
     } finally {
       if (sessionId !== null) await safeCloseSession(sessionId, '审查者')
     }
@@ -2037,8 +2087,17 @@ export function createTaskSupervisor(opts: TaskSupervisorOptions): TaskSuperviso
         }
         if (reserved(task.assignee).length + freeReviews(task.assignee) >= capacities(task.assignee)) continue
       }
+      const last: SupervisorStep | undefined = task.status === 'reviewing' && task.reviewStage !== 'final'
+        ? opts.tasks.steps(task.id).findLast((step) => step.kind !== 'decision') : undefined
+      const fallback = last?.cycle === task.cycle && last.attempt === task.attempt ? last.fallback : undefined
+      if (last && fallback && availableFallback(task, org) !== fallback.reviewer) {
+        await transition(task.id, { type: 'stopped', reason: fallback.reason, message: last.error ?? last.summary })
+        opts.tasks.clearDispatch(task.id)
+        kick()
+        continue
+      }
       const agentId = task.status === 'quota_wait' ? quotaExecutor(task) : task.status === 'reviewing'
-        ? (task.reviewStage === 'final' ? task.finalReviewer ?? null : effectivePeerReviewer(task, org))
+        ? (task.reviewStage === 'final' ? task.finalReviewer ?? null : fallback?.reviewer ?? effectivePeerReviewer(task, org))
         : task.status === 'implementing' || (task.status === 'waiting' && leadReady.get(task.id) === 'resume') || (task.status === 'queued' && task.worktree !== null) ? task.assignee : null
       let owner: string | null = null
       if (agentId !== null) {
@@ -2842,8 +2901,23 @@ export function createTaskSupervisor(opts: TaskSupervisorOptions): TaskSuperviso
     })
   }
 
-  const reviseTask = (task: TaskRecord): TaskRecord => {
-    const revised = applySignal(task, { type: 'revise' }, now())
+  const retryReviewStage = async (task: TaskRecord, signal: AbortSignal): Promise<TaskStep['stage']> => {
+    if (task.status !== 'needs_attention' || !isReviewAgentFailure(task.attention?.reason) || !task.worktree) return
+    const steps = opts.tasks.steps(task.id)
+    const failed = steps.findLast((step) => step.kind !== 'decision')
+    if (failed?.kind !== 'review' || failed.status !== 'failed' || failed.review
+      || failed.cycle !== task.cycle || failed.attempt !== task.attempt || failed.error !== task.attention?.message) return
+    const gate: SupervisorStep | undefined = steps.findLast((step) =>
+      step.kind === 'gate' || step.kind === 'implement' || step.kind === 'prepare')
+    if (gate?.kind !== 'gate' || gate.status !== 'passed' || !gate.gate?.passed || !gate.gatePatchHash
+      || (task.attempt > 0 && (gate.cycle !== task.cycle || gate.attempt !== task.attempt))) return
+    if (await reviewablePatchHash(task, signal) === gate.gatePatchHash) {
+      return failed.stage ?? 'peer'
+    }
+  }
+
+  const reviseTask = (task: TaskRecord, retryStage?: TaskStep['stage']): TaskRecord => {
+    const revised = applySignal(task, { type: 'revise', retryStage }, now())
     // Only an exhausted fuse receives another block; legacy tasks keep no allowance.
     if (task.turnAllowance !== undefined && task.usage.turns >= task.turnAllowance) {
       revised.turnAllowance = task.usage.turns + (task.limits.maxTaskTurns ?? 6)
@@ -3208,13 +3282,18 @@ export function createTaskSupervisor(opts: TaskSupervisorOptions): TaskSuperviso
           if (rebuilt !== null) { kick(); return rebuilt }
           step = opts.tasks.steps(task.id).find((entry) => entry.seq === step.seq) ?? step
         }
-        if (priorAttention !== null) rememberedAttention.set(task.id, priorAttention)
-        const updated = await updateTask(task.id, (current) => transaction(() => opts.tasks.update({
-          ...reviseTask(current), enqueueSeq: opts.tasks.nextSequence(),
-        })))
+        const retryStage = !req.note?.trim() && !req.rebase ? await retryReviewStage(task, signal) : undefined
+        if (priorAttention !== null && !retryStage) rememberedAttention.set(task.id, priorAttention)
+        const updated = await updateTask(task.id, (current) => {
+          const revised = reviseTask(current, retryStage)
+          const enqueueSeq = retryStage
+            ? opts.tasks.dispatchSequence(task.id, `review:${revised.cycle}:${revised.attempt}:${retryStage}`)
+            : opts.tasks.nextSequence()
+          return { ...revised, enqueueSeq }
+        })
         await changeStep(task.id, step, {
           status: 'passed',
-          summary: step.summary || '负责人要求再修订一轮',
+          summary: retryStage ? `仅重试${retryStage === 'final' ? '终审' : '同侪审查'}；${step.summary}` : step.summary || '负责人要求再修订一轮',
           endedAt: now(),
         })
         kick()

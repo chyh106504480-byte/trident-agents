@@ -52,6 +52,7 @@ import {
   shortenNextTimeout,
   controlledScheduleTimers,
   testLogger,
+  testQuotaHold,
   deferredTest,
   fixture,
   leadTurns,
@@ -97,6 +98,152 @@ describe('task thinking effort', () => {
       await closeSupervisorFixture(fixture)
     }
   })
+})
+
+describe('review session failure recovery', () => {
+  const implementation = { kind: 'reply', reply: workerReportReply() } as const
+  const approval = { kind: 'reply', reply: reviewReply('approve', '通过') } as const
+  const failure = { kind: 'reply', reply: '', stopReason: 'error', error: '登录过期' } as const
+  const changes = { kind: 'reply', reply: reviewReply('request_changes', '请修正边界条件') } as const
+  const fallbackOrg = () => {
+    const org = supervisorOrg()
+    org.members[1]!.reviewFallback = 'dsh'
+    return org
+  }
+
+  for (const secondFails of [false, true]) {
+    it(`dispatches the fallback after a peer failure and stops if it also fails (${secondFails})`, async () => {
+      const fixture = createSupervisorFixture(fallbackOrg())
+      try {
+        fixture.fakeHub.scripts.push(implementation, failure, secondFails
+          ? { kind: 'prestart_error', message: '备用进程退出' } : approval)
+        const task = await assignSupervisorTask(fixture)
+        fixture.supervisor.start()
+        const done = (await fixture.supervisor.wait(task.id, { timeoutMs: 5_000 })).task
+        assert.equal(done.status, secondFails ? 'needs_attention' : 'awaiting_acceptance')
+        const reviews = done.steps.filter((step) => step.kind === 'review')
+        assert.deepEqual(reviews.map((step) => [step.agentId, step.cycle, step.attempt]),
+          [['codex', 1, 1], ['dsh', 1, 1]])
+        assert.match(reviews[0]!.summary, /codex.*改由 dsh.*登录过期/u)
+        assert.doesNotMatch(reviews[1]!.summary, /额度挂起/u)
+        assert.equal(done.reviewRound, 1)
+        assert.equal(done.usage.turns, secondFails ? 2 : 3)
+        if (secondFails) assert.deepEqual(done.attention, { reason: 'agent_error', message: '备用进程退出' })
+      } finally { await closeSupervisorFixture(fixture) }
+    })
+  }
+
+  it('preserves the primary failure when the fallback is held before or after the switch is recorded', async () => {
+    for (const holdAtSwitch of [false, true]) {
+      const fixture = createSupervisorFixture(fallbackOrg())
+      const hold = () => fixture.store.putQuotaHold(testQuotaHold('dsh', Date.now()))
+      const unsubscribe = fixture.bus.subscribe({ kinds: ['task.step'] }, (event) => {
+        if (holdAtSwitch && event.kind === 'task.step' && event.step.summary.includes('改由 dsh')) hold()
+      })
+      try {
+        if (!holdAtSwitch) hold()
+        fixture.fakeHub.scripts.push(implementation, failure)
+        const task = await assignSupervisorTask(fixture)
+        fixture.supervisor.start()
+        const stopped = (await fixture.supervisor.wait(task.id, { timeoutMs: 5_000 })).task
+        assert.deepEqual(stopped.attention, { reason: 'agent_error', message: failure.error })
+        assert.equal(stopped.status, 'needs_attention')
+        assert.equal(fixture.fakeHub.createCalls.some((call) => call.agentId === 'dsh'), false)
+      } finally {
+        unsubscribe()
+        await closeSupervisorFixture(fixture)
+      }
+    }
+  })
+
+  it('returns changes to the worker and switches at most once across review rounds in a cycle', async () => {
+    for (const firstFails of [false, true]) {
+      const fixture = createSupervisorFixture(fallbackOrg())
+      try {
+        fixture.fakeHub.scripts.push(implementation)
+        if (firstFails) fixture.fakeHub.scripts.push({ kind: 'timeout' })
+        fixture.fakeHub.scripts.push(changes, implementation, firstFails ? failure : approval)
+        const task = await assignSupervisorTask(fixture)
+        fixture.supervisor.start()
+        const done = (await fixture.supervisor.wait(task.id, { timeoutMs: 5_000 })).task
+        assert.equal(done.status, firstFails ? 'needs_attention' : 'awaiting_acceptance')
+        assert.deepEqual(done.steps.filter((step) => step.kind === 'implement').map((step) => step.purpose), ['first', 'rework'])
+        assert.deepEqual(done.steps.filter((step) => step.kind === 'review').map((step) => step.agentId),
+          firstFails ? ['codex', 'dsh', 'codex'] : ['codex', 'codex'])
+      } finally { await closeSupervisorFixture(fixture) }
+    }
+  })
+
+  it('reuses the same gate on repeated bare retries and feeds a subsequent verdict to the worker', async () => {
+    const fixture = createSupervisorFixture()
+    try {
+      fixture.fakeHub.scripts.push(implementation, failure, failure, changes, implementation, approval)
+      const task = await assignSupervisorTask(fixture)
+      fixture.supervisor.start()
+      for (const cycle of [1, 2]) {
+        const stopped = (await fixture.supervisor.wait(task.id, { timeoutMs: 5_000 })).task
+        assert.equal(stopped.attention?.reason, 'agent_error')
+        assert.equal(stopped.cycle, cycle)
+        assert.equal(fixture.gateCalls.length, 1)
+        const retry = await fixture.supervisor.decide(task.id, { action: 'revise' }, 'claude')
+        assert.equal(retry.status, 'reviewing')
+      }
+      const done = (await fixture.supervisor.wait(task.id, { timeoutMs: 5_000 })).task
+      assert.equal(done.status, 'awaiting_acceptance')
+      assert.equal(fixture.gateCalls.length, 2)
+      assert.deepEqual(done.steps.filter((step) => step.kind === 'implement').map((step) => step.purpose), ['first', 'rework'])
+      assert.equal(done.reviewRound, 2)
+    } finally { await closeSupervisorFixture(fixture) }
+  })
+
+  for (const scenario of ['peer', 'final', 'note', 'rebase', 'changed patch', 'legacy gate', 'unreadable patch'] as const) {
+    it(`revises after a reviewer failure without a fallback (${scenario})`, async () => {
+      const org = supervisorOrg()
+      if (scenario === 'final') org.members[1]!.finalReviewedBy = 'dsh'
+      const fixture = createSupervisorFixture(org)
+      try {
+        fixture.fakeHub.scripts.push(implementation)
+        if (scenario === 'final') fixture.fakeHub.scripts.push(approval)
+        fixture.fakeHub.scripts.push(failure)
+        const task = await assignSupervisorTask(fixture, { limits: { maxTaskTurns: scenario === 'final' ? 3 : 2 } })
+        fixture.supervisor.start()
+        const stopped = (await fixture.supervisor.wait(task.id, { timeoutMs: 5_000 })).task
+        assert.equal(stopped.status, 'needs_attention')
+        assert.equal(stopped.attention?.reason, 'agent_error')
+        const failed = stopped.steps.at(-1)!
+        assert.equal(failed.kind, 'review')
+        assert.equal(failed.status, 'failed')
+        const reviewOnly = scenario === 'peer' || scenario === 'final'
+        if (scenario === 'changed patch') fixture.worktrees.setPatch('changed after the passing gate')
+        if (scenario === 'unreadable patch') fixture.worktrees.failDiff(new TridentError('internal', 'diff unavailable'))
+        if (scenario === 'legacy gate') {
+          const gate = stopped.steps.find((step) => step.kind === 'gate')!
+          const { gatePatchHash, ...legacy } = gate as typeof gate & { gatePatchHash?: string }
+          assert.ok(gatePatchHash)
+          fixture.store.updateStep(task.id, legacy)
+        }
+        if (!reviewOnly) fixture.fakeHub.scripts.push(implementation)
+        fixture.fakeHub.scripts.push(approval)
+        const revised = await fixture.supervisor.decide(task.id, { action: 'revise',
+          ...(scenario === 'note' ? { note: '调整实现' } : {}), rebase: scenario === 'rebase' }, 'claude')
+        assert.equal(revised.status, reviewOnly ? 'reviewing' : 'queued')
+        assert.equal(revised.turnAllowance, stopped.usage.turns * 2)
+        const done = (await fixture.supervisor.wait(task.id, { timeoutMs: 5_000 })).task
+        assert.equal(done.status, 'awaiting_acceptance')
+        const retried = done.steps.filter((step) => step.cycle === 2)
+        assert.deepEqual(retried.map((step) => step.kind), reviewOnly ? ['review'] : ['implement', 'gate', 'review'])
+        assert.equal(fixture.gateCalls.length, reviewOnly ? 1 : 2)
+        const workerTurns = fixture.fakeHub.prompts.filter((turn) =>
+          fixture.fakeHub.sessions.get(turn.sessionId)?.tags.includes('worker'))
+        assert.equal(workerTurns.length, reviewOnly ? 1 : 2)
+        const last = retried.at(-1)!
+        assert.equal(last.stage, failed.stage)
+        assert.notEqual(last.sessionId, failed.sessionId)
+        assert.equal(done.treeTurns, stopped.treeTurns! + (reviewOnly ? 1 : 2))
+        assert.equal(done.usage.turns, done.treeTurns)
+      } finally { await closeSupervisorFixture(fixture) }
+    })
+  }
 })
 
 describe('per-task turn fuse', () => {

@@ -1,3 +1,4 @@
+import './hub-identity-http.test.js'
 import assert from 'node:assert/strict'
 import './desktop-http.test.js'
 import './prompt-images-http.test.js'

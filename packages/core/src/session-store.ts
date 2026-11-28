@@ -19,6 +19,9 @@ import type {
   UsageReport,
 } from '@trident/protocol'
 
+// The session and task connections both write to trident.db.
+const BUSY_TIMEOUT_MS = 5000
+
 /** Optional filesystem location for the Trident database. */
 export type StoreOptions = { dataDir?: string }
 
@@ -345,6 +348,7 @@ export function createSessionStore(opts?: StoreOptions): SessionStore {
 
   const database = new DatabaseSync(join(dataDir, 'trident.db'))
   database.exec('PRAGMA journal_mode = WAL')
+  database.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`)
   database.exec('PRAGMA foreign_keys = ON')
   database.exec(`
     CREATE TABLE IF NOT EXISTS sessions (

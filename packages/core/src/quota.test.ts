@@ -48,6 +48,44 @@ import {
 import type { FakeTurn } from './test-support.js'
 
 describe('provider quota holds', () => {
+  it('gives recently elapsed undated quota clocks a minute before retrying', () => {
+    const codex = { agent: { id: 'codex', kind: 'codex' }, message: 'Hit your usage limit. Try again at 3:00 PM.' } as const
+    const claude = { agent: { id: 'claude', kind: 'claude' }, message: 'Usage limit reached. Resets 15:00 (UTC)' } as const
+    const cases = [
+      [codex, '15:00:00', '2026-11-25T15:01:00Z'],
+      [codex, '15:00:20', '2026-11-25T15:01:20Z'],
+      [claude, '15:14:00', '2026-11-25T15:15:00Z'],
+      [codex, '15:15:00', '2026-11-25T15:16:00Z'],
+      [codex, '15:16:00', '2026-11-26T15:00:00Z'],
+      [claude, '14:55:00', '2026-11-25T15:00:00Z'],
+    ] as const
+    for (const [provider, time, expected] of cases) {
+      const now = Date.parse(`2026-11-25T${time}Z`)
+      const hold = quotaHoldForFailure({ ...provider, taskId: 'tsk_clock', localTimeZone: 'UTC', now })
+      assert.equal(hold?.source, 'message', time)
+      assert.equal(hold.until, Date.parse(expected), time)
+    }
+  })
+
+  it('retries Gemini daily quota one minute after an exact Pacific midnight reset', () => {
+    const now = Date.parse('2026-11-25T08:00:00Z')
+    const hold = quotaHoldForFailure({ agent: { id: 'gemini', kind: 'gemini' }, taskId: 'tsk_clock',
+      message: 'exhausted your daily quota', localTimeZone: 'UTC', now })
+    assert.equal(hold?.source, 'policy')
+    assert.equal(hold.until, now + 60_000)
+  })
+
+  it('preserves future occurrences on DST changes when resolving an undated quota clock', () => {
+    for (const [at, clock, expected] of [
+      ['2026-11-01T05:45:00Z', '1:30 AM', '2026-11-01T06:30:00Z'],
+      ['2026-03-08T06:00:00Z', '2:30 AM', '2026-03-09T06:30:00Z'],
+    ] as const) {
+      const hold = quotaHoldForFailure({ agent: { id: 'codex', kind: 'codex' }, taskId: 'tsk_clock',
+        message: `Hit your usage limit. Try again at ${clock}.`, localTimeZone: 'America/New_York', now: Date.parse(at) })
+      assert.equal(hold?.until, Date.parse(expected), at)
+    }
+  })
+
   it('atomically merges quota holds and retains strike history across clearance, rollback and restart', () => {
     const { dir, store } = freshTaskStore()
     const at = Date.parse('2026-10-19T12:00:00Z')
@@ -1455,7 +1493,7 @@ describe('Antigravity model quota isolation', () => {
   })
 
   it('normalizes effort suffixes and counts strikes independently for each model and account', () => {
-    for (const suffix of ['', '-low', '-medium', '-high', '-xhigh']) assert.equal(normalizeQuotaModel(argon + suffix), argon)
+    for (const suffix of ['', '-low', '-medium', '-high', '-xhigh', '-max']) assert.equal(normalizeQuotaModel(argon + suffix), argon)
     assert.equal(normalizeQuotaModel(null), null)
     assert.equal(normalizeQuotaModel(undefined), null)
     assert.equal(normalizeQuotaModel('gpt-oss-120b'), 'gpt-oss-120b')

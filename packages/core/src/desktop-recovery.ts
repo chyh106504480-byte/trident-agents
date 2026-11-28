@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { existsSync, lstatSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { accessSync, constants, existsSync, lstatSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { homedir } from 'node:os'
 import { TridentError } from '@trident/protocol'
@@ -20,6 +20,22 @@ const save = (file: string, value: unknown): void => {
   const temporary = `${file}.${randomBytes(6).toString('hex')}.tmp`
   writeFileSync(temporary, JSON.stringify(value, null, 2) + '\n', { flag: 'wx', mode: 0o600 })
   renameSync(temporary, file)
+}
+
+/** Selects the Python executable for the recovery GUI check while preserving explicit overrides. */
+export function resolveRecoveryPython(python?: string, candidates?: readonly string[]): string {
+  if (python !== undefined) return python
+  const fallback = join(homedir(), '.local/bin/python3')
+  // Keep this order in sync with claudePythonCandidates in scripts/desktop-chat.mjs.
+  for (const path of candidates ?? [fallback, '/opt/homebrew/bin/python3', '/usr/local/bin/python3',
+    '/Library/Developer/CommandLineTools/usr/bin/python3', '/Applications/Xcode.app/Contents/Developer/usr/bin/python3']) {
+    try {
+      if (!statSync(path).isFile()) continue
+      accessSync(path, constants.X_OK)
+      return path
+    } catch { /* A missing or inaccessible installation leaves the next candidate eligible. */ }
+  }
+  return fallback
 }
 
 /** Read-only OS availability gate: a locked console never dispatches a GUI maintenance model. */
@@ -46,7 +62,8 @@ export function createDesktopRecovery(opts: {
   queue?: (helper: DesktopEndpoint, prompt: string, signal?: AbortSignal) => Promise<string>
 }): ((endpoint: DesktopEndpoint, message: DesktopMessage, signal?: AbortSignal) => Promise<void>) & { markHealthy(endpoint: DesktopEndpoint): void } {
   const now = opts.now ?? Date.now, alive = opts.alive ?? nativeProcessMatches
-  const guiAvailable = opts.guiAvailable ?? ((signal?: AbortSignal) => desktopGuiAvailable(opts.nativeOptions.python ?? join(homedir(), '.local/bin/python3'), signal))
+  let python: string | undefined
+  const guiAvailable = opts.guiAvailable ?? ((signal?: AbortSignal) => desktopGuiAvailable(python ??= resolveRecoveryPython(opts.nativeOptions.python), signal))
   const queue = opts.queue ?? (async (helper, prompt, signal) => {
     const output = await runDesktopCommand(opts.nativeOptions.codexCommand ?? 'codex',
       ['queue', '--thread', helper.nativeId, '--message', prompt], { cwd: helper.cwd ?? undefined, signal })

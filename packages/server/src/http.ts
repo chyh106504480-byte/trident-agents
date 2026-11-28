@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto'
 import { readFile, realpath } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { userInfo } from 'node:os'
@@ -833,6 +834,16 @@ export function createHttpHandler(
           } else {
             sendEmpty(res, 204)
           }
+          return
+        }
+        if (method === 'GET' && url.pathname === '/api/identity') {
+          const nonces = url.searchParams.getAll('nonce')
+          if (nonces.length !== 1 || !/^[0-9a-f]{64}$/u.test(nonces[0])) {
+            throw badRequest('nonce must be 64 lowercase hexadecimal characters')
+          }
+          const proof = createHmac('sha256', deps.token)
+            .update(`trident-identity-v1:${nonces[0]}`).digest('hex')
+          sendJson(res, 200, { proof })
           return
         }
         if (url.pathname.startsWith('/api/desktop/')) {

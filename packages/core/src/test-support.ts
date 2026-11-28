@@ -474,7 +474,7 @@ const orgText = JSON.stringify({
 })
 
 /** Shared across test shards to preserve the original fixture behaviour. */
-export const knownAgents = defaultDescriptors('/tmp').map(({ id }) => id)
+export const knownAgents = defaultDescriptors('/tmp', { TRIDENT_GLM: '1', TRIDENT_GEMINI_API: '1' }).map(({ id }) => id)
 
 /** Shared across test shards to preserve the original fixture behaviour. */
 export const mutableOrg = (): MutableJson => JSON.parse(orgText) as MutableJson
